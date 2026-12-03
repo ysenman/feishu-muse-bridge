@@ -1,0 +1,30 @@
+# 凭证与运行数据：绝不提交
+.env
+.env.*
+!.env.example
+messages.db
+messages.db-journal
+messages.db-wal
+messages.db-shm
+downloads/
+logs/
+
+# 开发过程笔记，只留本地
+research/adaptive-polling-and-repos-2026-12-03.md
+research/clawdbot-feishu-extraction-2026-12-03.md
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# 临时文件
+*.tmp
+*.log
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

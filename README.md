@@ -1,0 +1,234 @@
+# feishu-muse-bridge
+
+把飞书机器人接到 Muse 上。你可以在飞书里私聊机器人，或者在群里 @ 它，由 Muse 来回复。除了聊天，它还能收发文件、读写云文档和多维表格、建任务和提醒、管理群公告、转发消息。
+
+## 工作方式和限制
+
+Muse 没有给外部程序推送消息的聊天接口，也没有飞书连接器，所以这个项目走的是异步队列：
+
+1. `gateway.py` 通过飞书长连接收到消息，存进本地 SQLite。
+2. Muse 的 hook 每 5 秒查一次队列，有新消息就唤醒一个 worker。
+3. worker 写好回复，调用本机的 `queue_api.py`，由网关发回飞书。
+
+从发消息到收到回复一般不超过 1 分钟，大部分时间花在 worker 启动上。如果你需要秒回，这个方案不合适。
+
+另外几个限制：
+
+- 不支持实时语音通话。飞书没有给机器人开放通话和推流接口。
+- 语音消息可以收发，但没有语音转文字，Muse 听不懂内容。需要的话可以自己接一个 STT，比如 faster-whisper。
+- 视频只能看抽出来的画面（最多 8 帧），听不到声音。
+- 扫描版 PDF 抽不出文字，需要另外做 OCR。
+- 目前只支持飞书国内版。`.env` 里的 `FEISHU_DOMAIN` 是预留项，代码还没有读取它。
+
+## 架构
+
+```
+飞书客户端
+  → 飞书云端
+  → gateway.py（lark-oapi 长连接，订阅 im.message.receive_v1）
+  → messages.db（SQLite 队列：去重、丢弃 5 分钟前的旧消息、同一个群按顺序处理）
+  → hook feishu-new-message（每 5 秒查队列，有新消息才唤醒 worker）
+  → Muse worker：读消息、写回复、POST /queue/<id>/reply
+  → queue_api.py（127.0.0.1:8765）→ gateway.py 发消息
+  → 飞书云端 → 用户
+```
+
+还有一个看门狗 hook `feishu-bridge-watchdog`，每 60 秒检查一次服务。服务挂了它会自己重启，重启不了才唤醒 agent 处理。
+
+## 目录
+
+| 文件 | 用途 |
+|---|---|
+| `gateway.py` | 飞书长连接，收消息入队，发文本、文件、卡片 |
+| `queue_api.py` | 本机队列接口：`GET /queue/new`、`POST /queue/<id>/reply`、`/health` |
+| `muse_poll.py` | 打印队列里的消息，调试用，不调用 Muse |
+| `feishu_api.py` | 公共模块：tenant token、统一错误格式、按错误码重试 |
+| `feishu_util.py` | 回复分段、Markdown 链接处理、目标 ID 解析 |
+| `mention.py` | @ 的格式处理（文本和卡片两种写法） |
+| `fetch_resource.py` | 下载消息里的图片、文件、视频、音频 |
+| `extract_pdf.py` / `extract_video.py` | PDF 抽文字、视频抽帧 |
+| `send_file.py` / `send_image.py` | 发文件、视频、音频、图片（WebP 要先转 PNG） |
+| `send_card.py` | 发卡片消息，短回复发文本，长回复发卡片 |
+| `typing_indicator.py` | 在原消息上加或删 Typing 表情，表示正在处理 |
+| `create_task.py` / `task.py` | 建任务（可带一个提醒）；查询、修改、完成任务，管理子任务 |
+| `create_doc.py` | 新建文档并写入 Markdown，默认分享给你 |
+| `doc_comments.py` | 文档评论 |
+| `chat.py` | 建群、拉人、解散群、读写群公告 |
+| `forward.py` | 转发、合并转发、撤回 |
+| `read_history.py` | 读聊天记录 |
+| `wiki.py` / `drive.py` / `bitable.py` | 知识库、云盘、多维表格 |
+| `check_scopes.py` | 检查应用开了哪些权限 |
+| `hooks/` | 两个 hook 的脚本和 worker prompt |
+| `systemd/` | systemd 服务模板和安装脚本 |
+| `research/feishu-muse-skill-draft.md` | 给 worker 用的操作手册草稿，包括脚本用法和飞书接口的各种坑 |
+
+## 环境要求
+
+- Python 3.10 或更高（开发时用的是 3.12）
+- `ffmpeg` 和 `ffprobe`，用于视频抽帧和读取音视频时长。用系统包管理器装，比如 `sudo apt install ffmpeg`
+- 一个能创建并发布企业自建应用的飞书账号。长连接只支持企业自建应用，商店应用不行
+- 一台长期开机的机器，自己的电脑、VPS 或 Muse 的 VM 都可以。Muse 的 worker 要和网关在同一台机器上，因为 `queue_api.py` 只监听本机
+
+## 部署
+
+### 1. 配置飞书应用
+
+1. 在 [飞书开放平台](https://open.feishu.cn) 创建企业自建应用，添加“机器人”能力。
+2. 在“权限管理”里开通需要的权限。完整清单按功能分组写在 `check_scopes.py` 里：
+   - 收发消息（必需）：`im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:send_as_bot`、`im:resource`、`im:message:readonly`、`im:message:recall`、`im:message.reactions:read`、`im:message.reactions:write_only`、`contact:user.base:readonly`
+   - 文档：`docx:document`、`docx:document:create`、`docx:document:readonly`、`docx:document.block:convert`、`drive:drive`、`drive:drive:readonly`、`drive:permission`、`docs:document.comment:read/create/update`
+   - 任务：`task:task:read`、`task:task:write`（或 `task:task:writeonly`）
+   - 群聊：`im:chat:create`、`im:chat`、`im:chat:readonly`、`im:chat:read`、`im:chat:update`、`im:chat.members:read`、`im:chat.announcement:read`、`im:chat.announcement:write_only`
+   - 知识库和多维表格：`wiki:wiki` 相关权限、`bitable:app`（新名称是 `base:*`）。知识库还要把机器人加为空间成员才能访问。
+3. 在“事件与回调”里选择“使用长连接接收事件”，添加 `im.message.receive_v1`。`im.message.message_read_v1` 可选。
+4. 在“版本管理与发布”里创建版本并发布。每次改了权限或事件都要重新发版，管理员审核通过后才会生效。只开权限不发版，接口会一直报 99991672。
+5. 在“凭证与基础信息”里复制 App ID 和 App Secret，下一步要用。
+
+### 2. 安装
+
+```bash
+git clone <仓库地址> feishu-muse-bridge
+cd feishu-muse-bridge
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+```
+
+然后编辑 `.env`：
+
+| 变量 | 说明 |
+|---|---|
+| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书应用凭证 |
+| `ALLOWED_OPEN_IDS` | 允许使用机器人的 open_id，多个用逗号分隔。留空表示谁都能用，不建议这样上线 |
+| `FEISHU_OWNER_OPEN_ID` | 你自己的 open_id。新建的文档默认分享给它，任务和子任务默认指派给它 |
+| `FEISHU_DM_CHAT_ID` | 你和机器人私聊的 chat_id。`forward.py` 和 `read_history.py` 默认用它，`chat.py` 也靠它防止误删私聊 |
+| `QUEUE_API_KEY` | 队列接口的密钥，换成一串足够长的随机字符 |
+| `QUEUE_DB` / `QUEUE_API_HOST` / `QUEUE_API_PORT` | 默认 `messages.db`、`127.0.0.1`、`8765`，一般不用改 |
+| `DOWNLOAD_DIR` | 下载文件存放的目录，默认 `./downloads` |
+| `FEISHU_BOT_OPEN_ID`（可选） | 机器人自己的 open_id，解析 @ 时用来排除机器人。不填也能用 |
+| `FEISHU_USER_ACCESS_TOKEN`（可选） | 只有知识库搜索和任务搜索需要，要走 OAuth 获取 |
+
+open_id 和 chat_id 最简单的拿法：先启动网关，在飞书里给机器人发一条消息，然后去 `messages.db` 的 `open_id` 和 `chat_id` 字段里找。也可以用飞书通讯录接口查 open_id。
+
+### 3. 启动和验证
+
+```bash
+bash start.sh
+curl -s http://127.0.0.1:8765/health   # 返回 {"ok": true}
+```
+
+在飞书里给机器人发一句“你好”。网关日志里应该能看到 `im.message.receive_v1`，`messages.db` 里会多一条 `status=new` 的记录。也可以用 `muse_poll.py` 直接看队列：
+
+```bash
+./.venv/bin/python muse_poll.py
+./.venv/bin/python check_scopes.py   # 顺便检查权限
+```
+
+这时机器人还不会回复，要等第 5 步配好 hook 才行。
+
+### 4. 用 systemd 托管（推荐）
+
+`start.sh` 启动的进程在机器重启后就没了。长期运行建议交给 systemd：
+
+```bash
+bash systemd/install.sh   # 需要 root 或 sudo
+systemctl status feishu-gateway feishu-queue-api
+```
+
+安装脚本会把模板里的 `@BRIDGE_DIR@` 换成仓库的实际路径，所以仓库放在哪里都行。服务配置了 `Restart=always`，进程崩溃或机器重启后会自动拉起。换了机器的话，重新 clone 仓库再跑一次安装脚本就行。
+
+### 5. 注册 hook
+
+Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满足条件时才唤醒 worker。这个项目用到两个：
+
+| hook | 脚本 | prompt | 间隔 |
+|---|---|---|---|
+| `feishu-new-message` | `hooks/feishu-new-message.sh` | `hooks/feishu-new-message.prompt.md` | 5 秒 |
+| `feishu-bridge-watchdog` | `hooks/feishu-bridge-watchdog.sh` | `hooks/feishu-bridge-watchdog.prompt.md` | 60 秒 |
+
+让你的 Muse 按下面的步骤注册：
+
+1. 把两个 `.sh` 脚本放到 Muse 的 hook 脚本目录，默认是 `~/hooks/scripts/`。脚本默认仓库在 `~/workspace/feishu-muse-bridge`，放在别处的话设置环境变量 `FEISHU_BRIDGE_DIR`。
+2. 用 hook 注册接口新建两个 hook，id、脚本路径和间隔按上表填写，worker prompt 用对应 `.prompt.md` 文件的完整内容。
+3. 新建的 hook 默认是关闭的。先 dry run 一次，看到返回 silent（理由是 "feishu bridge healthy" 或 "no new feishu message"）就说明脚本没问题，然后再启用。
+
+`feishu-new-message` 的 prompt 已经覆盖了各类消息的处理方法，包括文件、任务、文档、评论、转发、群聊、卡片、知识库和多维表格，以及权限不足时怎么提示用户。
+
+如果你的环境没有 hook，也可以用定时任务代替：每 3 到 5 分钟调一次 `GET /queue/new`，写好回复后调 `POST /queue/<id>/reply`，请求头带上 `X-Api-Key: <QUEUE_API_KEY>`。效果一样，只是回复更慢。
+
+## 功能
+
+| 功能 | 说明 |
+|---|---|
+| 私聊和群聊 | 私聊直接回复；群里需要 @ 机器人。可以用 `ALLOWED_OPEN_IDS` 限制使用者 |
+| 消息队列 | 按 `message_id` 去重，丢弃 5 分钟前的消息（防止网关重启后重放），同一个群按顺序处理 |
+| 转发消息 | 先读出转发的完整内容，1.5 秒内跟着发来的消息合并处理，只回复一次 |
+| 引用回复 | 回复某条消息时，会把被引用的内容一起交给 worker |
+| 正在处理提示 | worker 开始处理时给原消息加一个 Typing 表情，回复后删掉 |
+| 长回复 | 超过 4000 字自动分段，@ 只放在第一段；短回复发文本，长回复发卡片 |
+| 图片、文件、音视频 | 可以收也可以发，单个文件上限 30MB，发送失败时改发文字提示 |
+| 文档 | 用飞书官方接口把 Markdown 转成文档，建好后自动分享给你；支持文档评论 |
+| 任务 | 新建（可带一个提醒，需要先设截止时间）、查询、修改、完成、子任务 |
+| 群聊 | 建群、拉人、解散群、读写群公告 |
+| 知识库、云盘、多维表格 | 知识库需要把机器人加为空间成员；知识库搜索只能用 user_access_token |
+| 聊天记录 | 读取单条消息或列出最近的消息 |
+| 权限自查 | `check_scopes.py` 按功能列出已开通和未开通的权限 |
+| 错误处理 | 统一错误格式（带 code 和 log_id），只对明确可以重试的错误码重试 |
+
+## 常见问题
+
+**接口报 99991672**
+
+缺权限。先跑 `check_scopes.py` 看缺了哪项，到飞书后台开通，然后创建版本并发布。不要反复重试同一个调用。
+
+**长连接连不上，报 `SSL: WRONG_VERSION_NUMBER` 之类的错误**
+
+说明机器出网需要走 HTTPS 代理。`gateway.py` 会读取环境变量里的代理设置。用 systemd 运行时，要把 `HTTPS_PROXY` 写进 `/etc/environment`，服务从这里读环境变量。
+
+**知识库搜索或任务搜索报 99991663 / 99991672**
+
+这两个接口只接受 `user_access_token`。用 tenant token 调用，就算权限开了也会被拒，需要通过 OAuth 拿到用户 token，填到 `FEISHU_USER_ACCESS_TOKEN`。
+
+**`check_scopes.py` 显示某个权限“仅 user 身份”**
+
+同一个权限可能分别授权给 tenant 身份和 user 身份。这个项目用 tenant token 调接口，所以原则上需要 tenant 身份的授权。不过“仅 user 身份”不代表 tenant 调用一定失败，最终以实际调用结果为准。
+
+**回复被拆成了好几条**
+
+回复超过 4000 字会分段发送，这是正常的，@ 只出现在第一段。
+
+**服务挂了**
+
+先看 `systemctl status feishu-gateway feishu-queue-api`。看门狗 hook 每 60 秒会检查一次并尝试恢复，恢复不了才唤醒 agent。
+
+## 安全
+
+- `.env` 已经在 `.gitignore` 里，不要提交。App Secret、token 和 `QUEUE_API_KEY` 只放在 `.env` 或服务器的环境变量里。
+- `ALLOWED_OPEN_IDS` 先只填你自己。
+- `messages.db` 和 `downloads/` 里是飞书消息原文和文件，只放在自己的机器上，定期清理。
+- 删群、删文件、删记录都必须加 `--confirm` 才会执行。`chat.py` 不会删除 `FEISHU_DM_CHAT_ID` 对应的私聊；没设置这个变量时这层保护不生效，脚本会先打印警告。
+
+## 测试
+
+```bash
+./.venv/bin/python -m unittest test_feishu_bridge test_gateway
+```
+
+单元测试只用假数据，不会调用真实的飞书接口。
+
+## 免责声明
+
+- 这是个人开发的非官方项目，与飞书、北京飞书科技有限公司、字节跳动以及 Muse 都没有任何关联，也没有得到它们的认可或支持。“飞书”“Lark”“Muse”等名称和商标归各自的所有者。
+- 使用这个项目需要你自己申请飞书应用，并遵守 [飞书开放平台](https://open.feishu.cn) 的相关协议、你所在组织的规定，以及当地的法律法规。
+- 机器人会读取和保存聊天内容和文件。部署之前，请确认你有权处理这些数据，并告知群里的其他成员。
+- 软件按“现状”提供，不做任何担保。因使用它造成的数据丢失、账号受限、产生费用或其他损失，由使用者自行承担。详见 [LICENSE](LICENSE)。
+
+## 致谢
+
+- [m1heng/clawdbot-feishu](https://github.com/m1heng/clawdbot-feishu)（MIT）：权限清单、去重和过期规则、@ 格式、正在处理提示、错误重试策略等设计参考了这个项目，没有复制它的代码。
+- 腾讯云开发者社区文章[《OpenClaw 接入飞书十步法》](https://cloud.tencent.com/developer/article/2649054)：网关的长连接写法参考了这篇文章。
+- [lark-oapi](https://github.com/larksuite/oapi-sdk-python)：飞书官方 Python SDK。
+
+## 许可证
+
+[MIT](LICENSE)

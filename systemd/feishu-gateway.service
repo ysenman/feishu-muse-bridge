@@ -1,0 +1,21 @@
+[Unit]
+Description=Feishu x Muse bridge gateway (wss long connection)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@BRIDGE_DIR@
+EnvironmentFile=/etc/environment
+ExecStart=@BRIDGE_DIR@/.venv/bin/python -u @BRIDGE_DIR@/gateway.py
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=10
+TimeoutStopSec=15
+KillMode=control-group
+StandardOutput=append:@BRIDGE_DIR@/logs/gateway-systemd.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target
