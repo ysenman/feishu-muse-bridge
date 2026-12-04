@@ -51,6 +51,7 @@ class Config:
     app_secret: str = os.environ.get("FEISHU_APP_SECRET", "")
     db_path: str = os.environ.get("QUEUE_DB", "messages.db")
     download_dir: str = os.environ.get("DOWNLOAD_DIR", "./downloads")
+    dm_chat_id: str = os.environ.get("FEISHU_DM_CHAT_ID", "")
     allowed_open_ids: set = None
 
     def __post_init__(self):
@@ -102,12 +103,126 @@ def init_db(path: str) -> sqlite3.Connection:
         )
         """
     )
+    # 回补用：飞书消息的 create_time（毫秒）。老库没有该列时补上，
+    # 旧行默认 0；enqueue() 写入新消息时一并存。
+    cols = [row[1] for row in conn.execute("PRAGMA table_info(messages)")]
+    if "create_time_ms" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN create_time_ms INTEGER DEFAULT 0")
     conn.commit()
     return conn
 
 
 DB = init_db(CONFIG.db_path)
 DB_LOCK = threading.Lock()
+
+
+# --- wss 心跳（断线自愈） --------------------------------------------------
+# 网关把连接状态写进 wss_status.json，供看门狗判断网关是否失联：
+# {"connected": bool, "conn_id": str, "connected_at": 毫秒时间戳,
+#  "last_heartbeat_at": 毫秒时间戳, "last_event_at": 毫秒时间戳,
+#  "last_backfill": {"at": 毫秒时间戳, "window_minutes": 60,
+#                   "found": N, "enqueued": N} 或 null}
+# 连接状态来源（lark-oapi ws.Client 的公开行为，不改 SDK）：
+# - on_reconnecting / on_reconnected 回调：断开 / 重连成功时触发；
+# - 监控线程轮询 ws_client._conn_id：SDK 在 _connect() 成功时赋值，
+#   在 _disconnect() 时清成 ""，所以非空即已连接，能覆盖初始连接。
+# 心跳线程每 30 秒刷新 last_heartbeat_at，但仅当 connected 为真；
+# 写文件一律 try/except，写失败绝不影响主循环。
+WSS_STATUS_FILE = os.environ.get("WSS_STATUS_FILE", "wss_status.json")
+WSS_HEARTBEAT_INTERVAL_S = 30
+WSS_STALE_MS = 180_000
+WSS_MONITOR_POLL_S = 5
+
+
+class WssStatus:
+    """wss 连接状态，线程安全；写文件失败只记日志，永不抛错。"""
+
+    def __init__(self, path: str = WSS_STATUS_FILE):
+        self.path = path
+        self._lock = threading.Lock()
+        self.data = {"connected": False, "conn_id": "", "connected_at": 0,
+                     "last_heartbeat_at": 0, "last_event_at": 0,
+                     "last_backfill": None}
+
+    def _write(self) -> None:
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False)
+            os.replace(tmp, self.path)
+        except Exception as exc:  # noqa: BLE001 - 状态写失败不影响主循环
+            print(f"[wss-status] write failed: {exc}")
+
+    def update(self, **kw) -> None:
+        with self._lock:
+            self.data.update(kw)
+            self._write()
+
+    def mark_connected(self, conn_id: str = "") -> None:
+        now = int(time.time() * 1000)
+        with self._lock:
+            self.data.update({"connected": True, "conn_id": conn_id or "",
+                              "connected_at": now, "last_heartbeat_at": now})
+            self._write()
+
+    def mark_disconnected(self) -> None:
+        with self._lock:
+            self.data["connected"] = False
+            self._write()
+
+    def mark_event(self) -> None:
+        with self._lock:
+            self.data["last_event_at"] = int(time.time() * 1000)
+            self._write()
+
+    def heartbeat(self) -> None:
+        with self._lock:
+            if self.data.get("connected"):
+                self.data["last_heartbeat_at"] = int(time.time() * 1000)
+                self._write()
+
+    def set_backfill(self, summary: dict) -> None:
+        with self._lock:
+            self.data["last_backfill"] = summary
+            self._write()
+
+
+WSS_STATUS = WssStatus()
+
+
+def is_wss_stale(status_data, now_ms: int, stale_ms: int = WSS_STALE_MS) -> bool:
+    """心跳过期判定（看门狗 bash 侧同款规则）：未连接，或心跳超过
+    stale_ms 未刷新，或数据缺失/非法，都算失联。"""
+    if not isinstance(status_data, dict):
+        return True
+    if not status_data.get("connected"):
+        return True
+    try:
+        last = int(status_data.get("last_heartbeat_at") or 0)
+    except (TypeError, ValueError):
+        return True
+    return now_ms - last > stale_ms
+
+
+def _wss_monitor_loop(ws_client, status: WssStatus, stop_event: threading.Event) -> None:
+    """轮询 ws_client._conn_id，发现初始连接与回调漏掉的重连。"""
+    last_conn_id = ""
+    while not stop_event.is_set():
+        try:
+            conn_id = getattr(ws_client, "_conn_id", "") or ""
+        except Exception:  # noqa: BLE001 - 取不到只当未连接
+            conn_id = ""
+        if conn_id and conn_id != last_conn_id:
+            last_conn_id = conn_id
+            status.mark_connected(conn_id)
+        stop_event.wait(WSS_MONITOR_POLL_S)
+
+
+def _wss_heartbeat_loop(status: WssStatus, stop_event: threading.Event) -> None:
+    """每 30 秒刷新心跳；仅当 connected 为真时写 last_heartbeat_at。"""
+    while not stop_event.is_set():
+        status.heartbeat()
+        stop_event.wait(WSS_HEARTBEAT_INTERVAL_S)
 
 # --- 逐群串行队列 -----------------------------------------------
 # 按 chat_id 的串行任务链（对应 clawdbot-feishu monitor.ts 的
@@ -236,14 +351,17 @@ def is_stale(create_time, now_ms: int) -> bool:
     return now_ms - ts > MAX_MESSAGE_AGE_MS
 
 
-def enqueue(message_id, chat_id, open_id, message_type, content, file_key="", file_name=""):
+def enqueue(message_id, chat_id, open_id, message_type, content, file_key="", file_name="",
+            create_time_ms=0):
     """message_id 去重：飞书重试时同一条只存一次。"""
     with DB_LOCK:
         cur = DB.execute(
             """INSERT OR IGNORE INTO messages
-               (message_id, chat_id, open_id, message_type, content, file_key, file_name)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (message_id, chat_id, open_id, message_type, content, file_key, file_name),
+               (message_id, chat_id, open_id, message_type, content, file_key, file_name,
+                create_time_ms)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (message_id, chat_id, open_id, message_type, content, file_key, file_name,
+             int(create_time_ms or 0)),
         )
         DB.commit()
         return cur.rowcount == 1
@@ -525,6 +643,167 @@ class ForwardedCoalescer:
 FORWARD_COALESCE = ForwardedCoalescer()
 
 
+# --- 启动回补（断线期间漏消息找回） -----------------------------------------
+# 网关启动时（wss 启动前，走 HTTP 接口，不依赖 wss）拉取用户私聊最近
+# 的消息，只把满足以下条件的入队（status='new'，SQLite 按 message_id
+# 去重）：create_time 比库里已有的最大 create_time_ms 新，且在启动前
+# 60 分钟以内；再加一道去重：库里 2 小时内已有文本完全相同的消息时
+# 跳过（防用户已重发后又回补出重复回答）。只回补私聊，不碰群聊。
+# 注意：5 分钟过期丢弃规则只针对实时收到的 wss 消息，回补不走那条。
+BACKFILL_WINDOW_MINUTES = 60
+BACKFILL_TEXT_DEDUP_HOURS = 2
+BACKFILL_MAX_PAGES = 5
+BACKFILL_PAGE_SIZE = 50
+
+
+def _max_create_time_ms(conn) -> int:
+    try:
+        row = conn.execute("SELECT MAX(create_time_ms) FROM messages").fetchone()
+        return int(row[0] or 0)
+    except Exception:  # noqa: BLE001 - 列不存在等情况按 0 处理
+        return 0
+
+
+def _has_same_text_recently(conn, text: str, hours: int = BACKFILL_TEXT_DEDUP_HOURS) -> bool:
+    """库里最近 hours 小时内是否已有文本完全相同的消息（created_at 为 UTC）。"""
+    if not (text or "").strip():
+        return False
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE content = ? "
+            "AND created_at >= datetime('now', ?)",
+            (text, f"-{int(hours)} hours")).fetchone()
+        return (row[0] or 0) > 0
+    except Exception:  # noqa: BLE001 - 查不到只当没有
+        return False
+
+
+def _sender_open_id(sender) -> str:
+    """取列表接口 sender 的 open_id：id 可能是 {"open_id": ...}，
+    也可能是纯字符串 open_id（id_type=open_id 时）；app 的 id 是
+    cli_... 字符串，不算 open_id，返回 ""。"""
+    sid = (sender or {}).get("id") or ""
+    if isinstance(sid, dict):
+        return sid.get("open_id") or ""
+    if isinstance(sid, str) and sid.startswith("ou_"):
+        return sid
+    return ""
+
+
+def filter_backfill_items(items, max_create_ms: int, window_start_ms: int,
+                          window_end_ms: int, allowed_open_ids=None):
+    """纯过滤：只保留用户本人发的、时间在窗口内、且比库里最新还新的消息，
+    按 create_time 升序返回（入队后队列保持时间顺序）。"""
+    kept = []
+    for item in items or []:
+        sender = item.get("sender") or {}
+        if (sender.get("sender_type") or "") != "user":
+            continue
+        open_id = _sender_open_id(sender)
+        if allowed_open_ids and open_id not in allowed_open_ids:
+            continue
+        try:
+            ct = int(item.get("create_time") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ct < 10**12:  # 容错：秒级时间戳转毫秒
+            ct *= 1000
+        if ct <= max_create_ms:
+            continue
+        if ct < window_start_ms or ct > window_end_ms:
+            continue
+        kept.append((ct, item))
+    kept.sort(key=lambda p: p[0])
+    return [item for _, item in kept]
+
+
+def _backfill_item_to_parts(item, fetch_forwarded=None):
+    """把列表接口的一条消息转成 (message_type, text, file_key, file_name,
+    parent_id)。转发消息尽量读完整内容，取不到用事件内容兜底。"""
+    msg_type = item.get("msg_type", "") or ""
+    body = (item.get("body") or {}).get("content", "") or ""
+    text, fk, fn = parse_content(msg_type, body)
+    if msg_type in FORWARDED_MESSAGE_TYPES:
+        full_text, full_fk, full_fn = fetch_forwarded_text(item.get("message_id", ""),
+                                                           fetch_forwarded)
+        if full_text.strip():
+            text, fk, fn = full_text, full_fk, full_fn
+    return msg_type, text, fk, fn, item.get("parent_id") or ""
+
+
+def run_backfill(conn, chat_id: str, list_fn, now_ms: int,
+                 window_minutes: int = BACKFILL_WINDOW_MINUTES,
+                 allowed_open_ids=None, fetch_parent=None, fetch_forwarded=None):
+    """回补主流程。list_fn(page_token) -> (items, has_more, next_page_token)。
+    返回 {"found": N, "enqueued": N, "skipped_dup_text": N, "chat_id": ...}。
+    list_fn 失败时返回 found=0，永不抛错阻塞启动。"""
+    summary = {"found": 0, "enqueued": 0, "skipped_dup_text": 0, "chat_id": chat_id}
+    if not chat_id:
+        print("[backfill] skipped: no FEISHU_DM_CHAT_ID")
+        return summary
+    window_start_ms = now_ms - int(window_minutes) * 60 * 1000
+    max_create_ms = _max_create_time_ms(conn)
+    page_token = ""
+    pages = 0
+    try:
+        while pages < BACKFILL_MAX_PAGES:
+            items, has_more, next_token = list_fn(page_token)
+            pages += 1
+            candidates = filter_backfill_items(items, max_create_ms,
+                                               window_start_ms, now_ms,
+                                               allowed_open_ids)
+            for item in candidates:
+                summary["found"] += 1
+                msg_type, text, fk, fn, parent_id = _backfill_item_to_parts(
+                    item, fetch_forwarded)
+                if parent_id and parent_id != item.get("message_id"):
+                    text = attach_reply_context(
+                        text, fetch_parent_text(parent_id, fetch_parent))
+                if _has_same_text_recently(conn, text):
+                    summary["skipped_dup_text"] += 1
+                    continue
+                sender = item.get("sender") or {}
+                open_id = _sender_open_id(sender)
+                try:
+                    ct = int(item.get("create_time") or 0)
+                except (TypeError, ValueError):
+                    ct = 0
+                if ct < 10**12:
+                    ct *= 1000
+                inserted = enqueue(item.get("message_id"), chat_id, open_id,
+                                   msg_type, text, fk, fn, create_time_ms=ct)
+                if inserted:
+                    summary["enqueued"] += 1
+            if not has_more or not next_token:
+                break
+            page_token = next_token
+    except Exception as exc:  # noqa: BLE001 - 回补失败不阻塞网关启动
+        print(f"[backfill] aborted: {exc}")
+    print(f"[backfill] chat={chat_id} found={summary['found']} "
+          f"enqueued={summary['enqueued']} "
+          f"skipped_dup_text={summary['skipped_dup_text']}")
+    return summary
+
+
+def _production_backfill_list_fn(chat_id: str):
+    """生产环境的 list_fn：feishu_api 取 token + 分页拉历史（带白名单重试）。"""
+    from feishu_api import api_request, get_tenant_access_token
+
+    token = get_tenant_access_token()
+
+    def list_fn(page_token):
+        params = {"container_id_type": "chat", "container_id": chat_id,
+                  "sort_type": "ByCreateTimeDesc", "page_size": BACKFILL_PAGE_SIZE}
+        if page_token:
+            params["page_token"] = page_token
+        data = api_request("GET", "/im/v1/messages", token, "list messages",
+                           params=params)
+        return (data.get("items") or [], bool(data.get("has_more")),
+                data.get("page_token") or "")
+
+    return list_fn
+
+
 def send_text(chat_id: str, text: str) -> None:
     """用 REST 客户端发文本。长连接客户端不能发消息。"""
     client = lark.Client.builder().app_id(CONFIG.app_id).app_secret(CONFIG.app_secret).build()
@@ -594,6 +873,12 @@ def _process_message(data: P2ImMessageReceiveV1, fetch_parent=None,
         else:
             text = attach_reply_context(text, fetch_parent_text(parent_id, fetch_parent))
             FORWARD_COALESCE.mark_companion(msg.chat_id, parent_id)
+    try:
+        create_ms = int(getattr(msg, "create_time", None) or 0)
+    except (TypeError, ValueError):
+        create_ms = 0
+    if create_ms < 10**12:
+        create_ms *= 1000
     inserted = enqueue(
         message_id=msg.message_id,
         chat_id=msg.chat_id,
@@ -602,6 +887,7 @@ def _process_message(data: P2ImMessageReceiveV1, fetch_parent=None,
         content=text,
         file_key=file_key,
         file_name=file_name,
+        create_time_ms=create_ms,
     )
     print(f"[recv] {'new' if inserted else 'dup'} {msg.message_id} {msg.message_type} {text[:80]}")
 
@@ -609,6 +895,7 @@ def _process_message(data: P2ImMessageReceiveV1, fetch_parent=None,
 def on_message(data: P2ImMessageReceiveV1) -> None:
     """飞书事件回调：只提交到所属 chat 的串行队列，立即返回，
     避免 3 秒超时重试。同一群按序处理，不同群并发。"""
+    WSS_STATUS.mark_event()
     chat_id = getattr(data.event.message, "chat_id", "") or "default"
     run_serial_per_chat(chat_id, lambda: _process_message(data))
 
@@ -617,12 +904,38 @@ def main() -> None:
     if not CONFIG.app_id or not CONFIG.app_secret:
         raise SystemExit("请先在 .env 里填 FEISHU_APP_ID 和 FEISHU_APP_SECRET")
     os.makedirs(CONFIG.download_dir, exist_ok=True)
+    # 先写一份未连接的心跳文件，看门狗在连接建立前不会误判旧状态。
+    WSS_STATUS.update(connected=False, conn_id="", connected_at=0,
+                      last_heartbeat_at=0, last_event_at=0)
+    # 启动回补：走 HTTP 拉私聊最近 60 分钟的消息，找回断线期间漏掉的；
+    # 失败不阻塞启动（回补函数内部已兜底）。
+    try:
+        list_fn = _production_backfill_list_fn(CONFIG.dm_chat_id)
+        summary = run_backfill(DB, CONFIG.dm_chat_id, list_fn,
+                               int(time.time() * 1000),
+                               allowed_open_ids=CONFIG.allowed_open_ids)
+        summary["at"] = int(time.time() * 1000)
+        summary["window_minutes"] = BACKFILL_WINDOW_MINUTES
+        WSS_STATUS.set_backfill(summary)
+    except Exception as exc:  # noqa: BLE001 - 回补失败不阻塞网关启动
+        print(f"[backfill] startup backfill failed: {exc}")
     handler = (
         lark.EventDispatcherHandler.builder("", "")
         .register_p2_im_message_receive_v1(on_message)
         .build()
     )
     ws_client = lark.ws.Client(CONFIG.app_id, CONFIG.app_secret, event_handler=handler)
+    # SDK 回调：断开 / 重连成功时更新心跳状态（初始连接由监控线程发现）。
+    ws_client.on_reconnecting = lambda: WSS_STATUS.mark_disconnected()
+    ws_client.on_reconnected = lambda: WSS_STATUS.mark_connected(
+        getattr(ws_client, "_conn_id", "") or "")
+    stop_event = threading.Event()
+    threading.Thread(target=_wss_monitor_loop,
+                     args=(ws_client, WSS_STATUS, stop_event),
+                     daemon=True, name="wss-monitor").start()
+    threading.Thread(target=_wss_heartbeat_loop,
+                     args=(WSS_STATUS, stop_event),
+                     daemon=True, name="wss-heartbeat").start()
     print("[gateway] starting Feishu long connection (wss), Ctrl+C to stop")
     ws_client.start()
 

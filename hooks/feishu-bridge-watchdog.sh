@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
 # 看门狗：飞书网关 + 队列 API 掉线或丢 unit 时自己恢复，恢复不了才叫醒 agent。
 # 每 60 秒跑一次。只在修不好时 wake，平时 silent，不消耗 token。
+# 另有 wss 心跳检查（$BRIDGE/wss_status.json）与断线 episode 跟踪（hook state）。
+# 注意：传给 log / wake / silent 的第二个参数必须是 JSON（jq -cn 构造），
+# 否则 runtime 校验失败、set -e 下脚本直接退出。
+# 仓库位置：默认 ~/workspace/feishu-muse-bridge，换了地方就设 FEISHU_BRIDGE_DIR。
+# BRIDGE / SYSTEMD_DIR 可用环境变量覆盖（沙盒测试用），默认是真实路径。
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 
-# 仓库位置：默认 ~/workspace/feishu-muse-bridge，换了地方就设 FEISHU_BRIDGE_DIR
-BRIDGE="${FEISHU_BRIDGE_DIR:-$HOME/workspace/feishu-muse-bridge}"
+BRIDGE="${BRIDGE:-${FEISHU_BRIDGE_DIR:-$HOME/workspace/feishu-muse-bridge}}"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 FAILED=""
 
 fix_unit() {
   local unit="$1" svc="$2"
-  if [[ ! -f "/etc/systemd/system/$unit" ]]; then
+  if [[ ! -f "$SYSTEMD_DIR/$unit" ]]; then
     if [[ -f "$BRIDGE/systemd/$unit" ]]; then
       # unit 是模板（@BRIDGE_DIR@ 占位符），先渲染再安装，不要直接 cp
       sed "s|@BRIDGE_DIR@|$BRIDGE|g" "$BRIDGE/systemd/$unit" > "/tmp/$unit" 2>/dev/null || { FAILED="$FAILED $svc:unit-render-failed"; return; }
-      cp "/tmp/$unit" "/etc/systemd/system/$unit" 2>/dev/null || { FAILED="$FAILED $svc:unit-copy-failed"; return; }
+      cp "/tmp/$unit" "$SYSTEMD_DIR/$unit" 2>/dev/null || { FAILED="$FAILED $svc:unit-copy-failed"; return; }
       systemctl daemon-reload 2>/dev/null || { FAILED="$FAILED $svc:daemon-reload-failed"; return; }
       systemctl enable "$unit" >/dev/null 2>&1 || true
       log "feishu watchdog: reinstalled missing unit $unit"
@@ -45,14 +50,105 @@ if [[ "$HEALTH_OK" != "1" ]]; then
   FAILED="$FAILED queue_api:health-check-failed"
 fi
 
-if [[ -n "$FAILED" ]]; then
-  LAST=$(hook_state_get | jq -r '.last_wake_at // 0')
-  NOW=$(date +%s)
-  if [[ $((NOW - LAST)) -lt 600 ]]; then
-    silent "feishu watchdog still failing (throttled)" "$(jq -cn --arg failed "$FAILED" '{failed: $failed}')"
+# wss 心跳检查：网关进程活着不代表 wss 还连着。
+# wss_status.json 由网关写；缺失或解析失败按失联处理。
+# 失联时只 restart 已 active 的网关；restart 后不立刻判恢复，等下次心跳确认。
+WSS_STALE=0
+WSS_CONNECTED="false"
+WSS_LAST_HB="0"
+if [[ -f "$BRIDGE/wss_status.json" ]]; then
+  WSS_CONNECTED=$(jq -r '.connected // false' "$BRIDGE/wss_status.json" 2>/dev/null || echo "false")
+  WSS_LAST_HB=$(jq -r '.last_heartbeat_at // 0' "$BRIDGE/wss_status.json" 2>/dev/null || echo "0")
+fi
+case "$WSS_LAST_HB" in ''|*[!0-9-]*) WSS_LAST_HB="0" ;; esac
+NOW_MS=$(date +%s%3N)
+if [[ "$WSS_CONNECTED" != "true" ]]; then
+  WSS_STALE=1
+elif [[ $((NOW_MS - WSS_LAST_HB)) -gt 180000 ]]; then
+  WSS_STALE=1
+fi
+if [[ "$WSS_STALE" == "1" ]]; then
+  FAILED="$FAILED gateway:wss-stale"
+  if systemctl is-active --quiet feishu-gateway.service 2>/dev/null; then
+    if systemctl restart feishu-gateway.service 2>/dev/null; then
+      log "feishu watchdog: restarted gateway (wss stale)"
+    else
+      FAILED="$FAILED gateway:wss-restart-failed"
+    fi
   fi
-  hook_state_set "$(jq -cn --argjson at "$NOW" '{last_wake_at: $at}')"
-  wake "feishu bridge watchdog: recovery failed" "$(jq -cn --arg failed "$FAILED" '{failed: $failed}')"
+fi
+
+# ---- 断线 episode 跟踪（hook state）----
+# 状态字段：outage_since（断线开始的秒时间戳，0 = 无 open episode）、
+# cause（首次失败原因）、notified（断线期间是否已 wake 通知过）、
+# last_wake_at（上次 wake 的秒时间戳，10 分钟节流用）。
+STATE=$(hook_state_get)
+OUTAGE_SINCE=$(printf '%s' "$STATE" | jq -r '.outage_since // 0')
+EP_CAUSE=$(printf '%s' "$STATE" | jq -r '.cause // ""')
+NOTIFIED=$(printf '%s' "$STATE" | jq -r '.notified // false')
+LAST=$(printf '%s' "$STATE" | jq -r '.last_wake_at // 0')
+NOW=$(date +%s)
+
+save_episode() {
+  # $1=outage_since $2=cause $3=notified(true/false) $4=last_wake_at
+  hook_state_set "$(jq -cn --argjson outage_since "$1" --arg cause "$2" --argjson notified "$3" --argjson last_wake_at "$4" \
+    '{outage_since: $outage_since, cause: $cause, notified: $notified, last_wake_at: $last_wake_at}')"
+}
+
+clear_episode() {
+  # 只保留 last_wake_at（节流仍需要），清除 episode 字段。
+  hook_state_set "$(jq -cn --argjson last_wake_at "$1" '{last_wake_at: $last_wake_at}')"
+}
+
+read_backfill() {
+  if [[ -f "$BRIDGE/wss_status.json" ]]; then
+    jq -c '.last_backfill // null' "$BRIDGE/wss_status.json" 2>/dev/null || echo "null"
+  else
+    echo "null"
+  fi
+}
+
+if [[ -n "$FAILED" ]]; then
+  # 从 FAILED 里取失败原因：每段 "svc:reason" 取第一个冒号后的 reason，
+  # 第一段的 reason 即本次断线的首次失败原因。
+  FIRST_CAUSE=""
+  for _token in $FAILED; do
+    _reason="${_token#*:}"
+    if [[ -z "$FIRST_CAUSE" ]]; then
+      FIRST_CAUSE="$_reason"
+    fi
+  done
+  if [[ "$OUTAGE_SINCE" == "0" ]]; then
+    OUTAGE_SINCE="$NOW"
+    EP_CAUSE="$FIRST_CAUSE"
+    NOTIFIED="false"
+  fi
+  DOWNTIME=$((NOW - OUTAGE_SINCE))
+  if [[ $((NOW - LAST)) -lt 600 ]]; then
+    save_episode "$OUTAGE_SINCE" "$EP_CAUSE" "$NOTIFIED" "$LAST"
+    silent "feishu watchdog still failing (throttled)" "$(jq -cn --arg failed "$FAILED" --argjson downtime "$DOWNTIME" --arg cause "$EP_CAUSE" \
+      '{failed: $failed, recovered: false, downtime_seconds: $downtime, cause: $cause}')"
+  fi
+  save_episode "$OUTAGE_SINCE" "$EP_CAUSE" "true" "$NOW"
+  wake "feishu bridge watchdog: recovery failed" "$(jq -cn --arg failed "$FAILED" --argjson downtime "$DOWNTIME" --arg cause "$EP_CAUSE" \
+    '{failed: $failed, recovered: false, downtime_seconds: $downtime, cause: $cause}')"
+fi
+
+if [[ "$OUTAGE_SINCE" != "0" ]]; then
+  # 本轮无失败，断线结束。
+  DOWNTIME=$((NOW - OUTAGE_SINCE))
+  if [[ "$DOWNTIME" -gt 60 && "$NOTIFIED" == "false" ]]; then
+    # 断线超过 60 秒且期间没通知过：wake 一次告知恢复情况，再清除 episode。
+    # 注意：先清 state 再 wake（wake 会直接 exit，后面的清 state 跑不到）。
+    BACKFILL_JSON=$(read_backfill)
+    clear_episode "$LAST"
+    wake "feishu bridge recovered" "$(jq -cn --argjson downtime "$DOWNTIME" --arg cause "$EP_CAUSE" --argjson backfill "$BACKFILL_JSON" \
+      '{recovered: true, downtime_seconds: $downtime, cause: $cause, backfill: $backfill}')"
+  fi
+  # downtime <= 60，或断线期间已通知过：静默恢复，不打扰用户。
+  clear_episode "$LAST"
+  silent "feishu bridge recovered" "$(jq -cn --argjson downtime "$DOWNTIME" --arg cause "$EP_CAUSE" \
+    '{recovered: true, downtime_seconds: $downtime, cause: $cause}')"
 fi
 
 silent "feishu bridge healthy"

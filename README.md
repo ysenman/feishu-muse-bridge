@@ -33,7 +33,7 @@ Muse 没有给外部程序推送消息的聊天接口，也没有飞书连接器
   → 飞书云端 → 用户
 ```
 
-还有一个看门狗 hook `feishu-bridge-watchdog`，每 60 秒检查一次服务。服务挂了它会自己重启，重启不了才唤醒 agent 处理。
+还有一个看门狗 hook `feishu-bridge-watchdog`，每 60 秒检查一次服务和长连接心跳。服务挂了它会自己重启，重启不了才唤醒 agent 处理。详见“断线恢复”一节。
 
 ## 目录
 
@@ -60,6 +60,7 @@ Muse 没有给外部程序推送消息的聊天接口，也没有飞书连接器
 | `check_scopes.py` | 检查应用开了哪些权限 |
 | `hooks/` | 两个 hook 的脚本和 worker prompt |
 | `systemd/` | systemd 服务模板和安装脚本 |
+| `test_feishu_bridge.py` / `test_gateway.py` / `test_watchdog.sh` | 单元测试和看门狗的沙盒测试 |
 | `research/feishu-muse-skill-draft.md` | 给 worker 用的操作手册草稿，包括脚本用法和飞书接口的各种坑 |
 
 ## 环境要求
@@ -101,7 +102,7 @@ cp .env.example .env
 | `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书应用凭证 |
 | `ALLOWED_OPEN_IDS` | 允许使用机器人的 open_id，多个用逗号分隔。留空表示谁都能用，不建议这样上线 |
 | `FEISHU_OWNER_OPEN_ID` | 你自己的 open_id。新建的文档默认分享给它，任务和子任务默认指派给它 |
-| `FEISHU_DM_CHAT_ID` | 你和机器人私聊的 chat_id。`forward.py` 和 `read_history.py` 默认用它，`chat.py` 也靠它防止误删私聊 |
+| `FEISHU_DM_CHAT_ID` | 你和机器人私聊的 chat_id。网关启动时靠它回补漏掉的消息，`forward.py` 和 `read_history.py` 默认用它，`chat.py` 也靠它防止误删私聊。不填就不做回补 |
 | `QUEUE_API_KEY` | 队列接口的密钥，换成一串足够长的随机字符 |
 | `QUEUE_DB` / `QUEUE_API_HOST` / `QUEUE_API_PORT` | 默认 `messages.db`、`127.0.0.1`、`8765`，一般不用改 |
 | `DOWNLOAD_DIR` | 下载文件存放的目录，默认 `./downloads` |
@@ -156,11 +157,23 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 
 如果你的环境没有 hook，也可以用定时任务代替：每 3 到 5 分钟调一次 `GET /queue/new`，写好回复后调 `POST /queue/<id>/reply`，请求头带上 `X-Api-Key: <QUEUE_API_KEY>`。效果一样，只是回复更慢。
 
+## 断线恢复
+
+网关进程还在，不代表长连接还连着。所以除了检查进程，还有一套心跳和回补机制：
+
+- **心跳**：网关把连接状态写进 `wss_status.json`，包括是否在线、最近一次心跳和收到事件的时间，以及最近一次回补的结果。在线时每 30 秒刷新一次心跳。
+- **看门狗**：每轮检查 unit 文件、服务状态和队列接口的 `/health`，再看心跳。心跳超过 180 秒没更新，或者文件不存在，就当作断线，重启网关。
+- **断线记录**：看门狗用 hook state 记下每次断线的开始时间和原因。恢复后，如果断了超过 60 秒，会唤醒一次 worker，在飞书里告诉你断了多久、消息补回来没有。60 秒以内的断线不打扰你。一直修不好时，10 分钟内最多唤醒一次。
+- **启动回补**：网关每次启动时，会通过 HTTP 接口拉取私聊最近 60 分钟的消息，把断线期间漏掉的放进队列。按 `message_id` 去重；队列里 2 小时内有相同文字的消息会跳过，避免你重发过之后又回答一遍。只补私聊，不补群聊，需要先设置 `FEISHU_DM_CHAT_ID`。
+
+这套机制有两个限制：超过 60 分钟的消息补不回来，需要重发；看门狗和网关跑在同一台机器上，机器本身宕机或被替换时，看门狗也会停，只能等机器恢复后再补。
+
 ## 功能
 
 | 功能 | 说明 |
 |---|---|
 | 私聊和群聊 | 私聊直接回复；群里需要 @ 机器人。可以用 `ALLOWED_OPEN_IDS` 限制使用者 |
+| 断线恢复 | 心跳检测、自动重启网关、启动时回补私聊最近 60 分钟的消息，见上一节 |
 | 消息队列 | 按 `message_id` 去重，丢弃 5 分钟前的消息（防止网关重启后重放），同一个群按顺序处理 |
 | 转发消息 | 先读出转发的完整内容，1.5 秒内跟着发来的消息合并处理，只回复一次 |
 | 引用回复 | 回复某条消息时，会把被引用的内容一起交给 worker |
@@ -199,7 +212,7 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 
 **服务挂了**
 
-先看 `systemctl status feishu-gateway feishu-queue-api`。看门狗 hook 每 60 秒会检查一次并尝试恢复，恢复不了才唤醒 agent。
+先看 `systemctl status feishu-gateway feishu-queue-api`，再看 `wss_status.json` 里的 `connected` 和 `last_heartbeat_at`。看门狗 hook 每 60 秒会检查一次并尝试恢复，恢复不了才唤醒 agent。网关重启后会自动补回私聊最近 60 分钟漏掉的消息，更早的需要重发。
 
 ## 安全
 
@@ -215,6 +228,14 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 ```
 
 单元测试只用假数据，不会调用真实的飞书接口。
+
+看门狗有单独的沙盒测试，会用替身代替 `systemctl` 和 `curl`，状态文件都放在临时目录，不会碰真实服务：
+
+```bash
+bash test_watchdog.sh
+```
+
+它需要 bash、jq、GNU date 和 Muse 的 hook runtime（默认 `~/hooks/runtime/hatch_hook_runtime.sh`，可以用 `HATCH_HOOK_RUNTIME` 指定），所以要在部署了 Muse hook 的机器上跑。
 
 ## 免责声明
 

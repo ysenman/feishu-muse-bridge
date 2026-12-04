@@ -1,4 +1,4 @@
-"""gateway.py 逐群串行队列与引用上下文的单测。
+"""gateway.py 逐群串行队列、引用上下文、wss 心跳与启动回补的单测。
 
 只用标准库 unittest。运行方法（cwd 任意，测试自己隔离数据库）：
     cd ~/workspace/feishu-muse-bridge && ./.venv/bin/python -m unittest test_gateway -v
@@ -20,6 +20,9 @@ from types import SimpleNamespace
 # --- 导入 gateway 之前先隔离环境 -------------------------------------------
 _TMPDIR = tempfile.mkdtemp(prefix="gw-test-")
 os.environ["QUEUE_DB"] = os.path.join(_TMPDIR, "test-messages.db")
+# 心跳文件也要隔离：on_message 会写 WSS_STATUS，不隔离会覆盖线上真实文件、
+# 把 connected 写成 false，误触发看门狗重启网关。
+os.environ["WSS_STATUS_FILE"] = os.path.join(_TMPDIR, "wss_status.json")
 os.environ["ALLOWED_OPEN_IDS"] = ""
 os.environ["FEISHU_APP_ID"] = "test-app-id"
 os.environ["FEISHU_APP_SECRET"] = "test-app-secret"
@@ -382,6 +385,166 @@ class TestForwardedProcessMessage(unittest.TestCase):
         full = self._full_rows()
         self.assertEqual(len(full), 1)
         self.assertEqual(full[0][3], "占位文本")
+
+
+class TestWssStatus(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wss-test-")
+        self.path = os.path.join(self.tmp, "wss_status.json")
+        self.st = gateway.WssStatus(self.path)
+
+    def _read(self):
+        with open(self.path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_initial_file_not_connected(self):
+        self.assertFalse(self.st.data["connected"])
+        self.st.update(connected=False)
+        self.assertFalse(self._read()["connected"])
+
+    def test_mark_connected_sets_fields_and_writes(self):
+        self.st.mark_connected("conn_123")
+        d = self._read()
+        self.assertTrue(d["connected"])
+        self.assertEqual(d["conn_id"], "conn_123")
+        self.assertGreater(d["connected_at"], 0)
+        self.assertEqual(d["last_heartbeat_at"], d["connected_at"])
+
+    def test_heartbeat_only_when_connected(self):
+        self.st.heartbeat()  # 未连接：不写心跳
+        self.assertFalse(os.path.exists(self.path))
+        self.st.mark_connected("c1")
+        before = self._read()["last_heartbeat_at"]
+        time.sleep(0.01)
+        self.st.heartbeat()
+        self.assertGreaterEqual(self._read()["last_heartbeat_at"], before)
+
+    def test_mark_disconnected_clears_connected(self):
+        self.st.mark_connected("c1")
+        self.st.mark_disconnected()
+        self.assertFalse(self._read()["connected"])
+
+    def test_is_wss_stale(self):
+        now = int(time.time() * 1000)
+        self.assertTrue(gateway.is_wss_stale(None, now))
+        self.assertTrue(gateway.is_wss_stale({}, now))
+        self.assertTrue(gateway.is_wss_stale({"connected": False}, now))
+        self.assertTrue(gateway.is_wss_stale(
+            {"connected": True, "last_heartbeat_at": now - 181_000}, now))
+        self.assertFalse(gateway.is_wss_stale(
+            {"connected": True, "last_heartbeat_at": now - 30_000}, now))
+        self.assertTrue(gateway.is_wss_stale(
+            {"connected": True, "last_heartbeat_at": "not-a-number"}, now))
+
+
+def _backfill_item(message_id, text, create_ms, open_id="ou_owner",
+                   sender_type="user", msg_type="text", id_as_dict=False):
+    # 真实列表接口里 sender.id 是纯字符串 open_id（id_type=open_id）；
+    # id_as_dict=True 覆盖旧的 {"open_id": ...} 形态，两种都要认。
+    sid = {"open_id": open_id} if id_as_dict else open_id
+    return {"message_id": message_id,
+            "msg_type": msg_type,
+            "create_time": create_ms,
+            "body": {"content": json.dumps({"text": text}, ensure_ascii=False)},
+            "sender": {"sender_type": sender_type, "id": sid},
+            "parent_id": ""}
+
+
+class TestBackfill(unittest.TestCase):
+    def setUp(self):
+        gateway.DB.execute("DELETE FROM messages")
+        gateway.DB.commit()
+        self.now = int(time.time() * 1000)
+
+    def _run(self, items, allowed=None):
+        def list_fn(page_token):
+            return items, False, ""
+        return gateway.run_backfill(
+            gateway.DB, "oc_dm", list_fn, self.now,
+            allowed_open_ids=allowed or {"ou_owner"},
+            fetch_parent=lambda pid: ("text", json.dumps({"text": ""})))
+
+    def test_window_and_max_create_time(self):
+        # 库里已有一条 create_time_ms=now-10 分钟的消息
+        gateway.enqueue("om_old", "oc_dm", "ou_owner", "text", "旧消息",
+                        create_time_ms=self.now - 10 * 60 * 1000)
+        items = [
+            _backfill_item("om_a", "窗口内新消息", self.now - 5 * 60 * 1000),
+            _backfill_item("om_b", "比库里旧", self.now - 20 * 60 * 1000),
+            _backfill_item("om_c", "超出 60 分钟窗口", self.now - 61 * 60 * 1000),
+            _backfill_item("om_d", "未来的消息", self.now + 60 * 1000),
+        ]
+        summary = self._run(items)
+        self.assertEqual(summary["found"], 1)
+        self.assertEqual(summary["enqueued"], 1)
+        self.assertEqual([r[0] for r in db_rows()], ["om_old", "om_a"])
+
+    def test_sender_and_allowlist_filter(self):
+        items = [
+            _backfill_item("om_bot", "机器人回显", self.now - 1000,
+                           open_id="ou_bot", sender_type="app"),
+            _backfill_item("om_other", "别人发的", self.now - 1000,
+                           open_id="ou_other"),
+            _backfill_item("om_mine", "我发的", self.now - 1000),
+        ]
+        summary = self._run(items)
+        self.assertEqual(summary["enqueued"], 1)
+        self.assertEqual(db_rows()[0][0], "om_mine")
+
+    def test_message_id_dup_not_reenqueued(self):
+        items = [_backfill_item("om_x", "同一条", self.now - 1000)]
+        self.assertEqual(self._run(items)["enqueued"], 1)
+        self.assertEqual(self._run(items)["enqueued"], 0)  # 第二次被去重
+
+    def test_same_text_within_2h_skipped(self):
+        gateway.enqueue("om_first", "oc_dm", "ou_owner", "text", "你好")
+        items = [_backfill_item("om_second", "你好", self.now - 1000)]
+        summary = self._run(items)
+        self.assertEqual(summary["found"], 1)
+        self.assertEqual(summary["enqueued"], 0)
+        self.assertEqual(summary["skipped_dup_text"], 1)
+
+    def test_same_text_older_than_2h_not_skipped(self):
+        gateway.enqueue("om_first", "oc_dm", "ou_owner", "text", "你好")
+        gateway.DB.execute(
+            "UPDATE messages SET created_at = datetime('now', '-3 hours') "
+            "WHERE message_id = 'om_first'")
+        gateway.DB.commit()
+        items = [_backfill_item("om_second", "你好", self.now - 1000)]
+        summary = self._run(items)
+        self.assertEqual(summary["enqueued"], 1)
+        self.assertEqual(summary["skipped_dup_text"], 0)
+
+    def test_no_chat_id_skips(self):
+        def list_fn(page_token):
+            self.fail("无 chat_id 时不应调列表接口")
+        summary = gateway.run_backfill(gateway.DB, "", list_fn, self.now)
+        self.assertEqual(summary["enqueued"], 0)
+
+    def test_list_failure_never_raises(self):
+        def boom(page_token):
+            raise RuntimeError("api down")
+        summary = gateway.run_backfill(gateway.DB, "oc_dm", boom, self.now)
+        self.assertEqual(summary["found"], 0)
+        self.assertEqual(summary["enqueued"], 0)
+
+    def test_sender_id_string_and_dict_forms(self):
+        # sender.id 是字符串 open_id 时不崩；dict 形态也认
+        items = [
+            _backfill_item("om_str", "字符串 id", self.now - 1000),
+            _backfill_item("om_dict", "字典 id", self.now - 2000,
+                           open_id="ou_owner", id_as_dict=True),
+        ]
+        summary = self._run(items)
+        self.assertEqual(summary["enqueued"], 2)
+
+    def test_enqueue_stores_create_time_ms(self):
+        gateway.enqueue("om_ct", "oc_dm", "ou_owner", "text", "带时间",
+                        create_time_ms=123456789)
+        row = gateway.DB.execute(
+            "SELECT create_time_ms FROM messages WHERE message_id='om_ct'"
+        ).fetchone()
+        self.assertEqual(row[0], 123456789)
 
 
 if __name__ == "__main__":

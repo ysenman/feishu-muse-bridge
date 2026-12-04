@@ -8,6 +8,8 @@ messages.db-wal
 messages.db-shm
 downloads/
 logs/
+wss_status.json
+wss_status.json.tmp
 
 # 开发过程笔记，只留本地
 research/adaptive-polling-and-repos-2026-12-03.md
