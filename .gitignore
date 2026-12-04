@@ -11,7 +11,8 @@ logs/
 wss_status.json
 wss_status.json.tmp
 
-# 开发过程笔记，只留本地
+# 开发过程笔记和个人文档，只留本地
+doc.md
 research/adaptive-polling-and-repos-2026-12-03.md
 research/clawdbot-feishu-extraction-2026-12-03.md
 
