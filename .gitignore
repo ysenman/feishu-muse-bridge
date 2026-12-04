@@ -10,8 +10,11 @@ downloads/
 logs/
 wss_status.json
 wss_status.json.tmp
+last_outage_notice.json
 
-# 开发过程笔记和个人文档，只留本地
+# 开发过程笔记、个人文档和测试文件，只留本地
+test_*.py
+test_*.sh
 doc.md
 research/adaptive-polling-and-repos-2026-12-03.md
 research/clawdbot-feishu-extraction-2026-12-03.md

@@ -173,10 +173,12 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 
 - **心跳**：网关把连接状态写进 `wss_status.json`，包括是否在线、最近一次心跳和收到事件的时间，以及最近一次回补的结果。在线时每 30 秒刷新一次心跳。
 - **看门狗**：每轮检查 unit 文件、服务状态和队列接口的 `/health`，再看心跳。心跳超过 180 秒没更新，或者文件不存在，就当作断线，重启网关。
-- **断线记录**：看门狗用 hook state 记下每次断线的开始时间和原因。恢复后，如果断了超过 60 秒，会唤醒一次 worker，在飞书里告诉你断了多久、消息补回来没有。60 秒以内的断线不打扰你。一直修不好时，10 分钟内最多唤醒一次。
+- **断线记录**：看门狗用 hook state 记下每次断线的开始时间和原因。恢复后，如果断了超过 60 秒，会唤醒一次 worker，在飞书里告诉你断了多久、消息补回来没有。60 秒以内的断线不打扰你。一直修不好时，10 分钟内最多唤醒一次，而且修复期间不发通知，等恢复后只发一条。
+- **只留最新一条通知**：恢复通知由 `send_outage_notice.py` 发送。它会先撤回上一条断线通知再发新的，上一条的 message_id 记在 `last_outage_notice.json`（运行时状态，已在 `.gitignore` 里）。这样一天断好几次，飞书里也只留最新一条。飞书只能撤回 24 小时内发的消息，更早的旧通知会留着。
+- **机器被替换**：机器被替换期间看门狗也停了，恢复后看不到断线过程。这时它会发现 unit 文件不见了，重装 unit 并启动服务，再按心跳文件里最后一次心跳估算断线时长。超过 60 秒照样发恢复通知，原因记为 `vm-replaced`。
 - **启动回补**：网关每次启动时，会通过 HTTP 接口拉取私聊最近 60 分钟的消息，把断线期间漏掉的放进队列。按 `message_id` 去重；队列里 2 小时内有相同文字的消息会跳过，避免你重发过之后又回答一遍。只补私聊，不补群聊，需要先设置 `FEISHU_DM_CHAT_ID`。
 
-这套机制有两个限制：超过 60 分钟的消息补不回来，需要重发；看门狗和网关跑在同一台机器上，机器本身宕机或被替换时，看门狗也会停，只能等机器恢复后再补。
+这套机制有两个限制：超过 60 分钟的消息补不回来，需要重发；看门狗和网关跑在同一台机器上，机器本身宕机或被替换时，看门狗也会停，只能等机器恢复后再补，断线时长也只能按最后一次心跳估算。
 
 ### 目录
 
@@ -198,12 +200,13 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 | `doc_comments.py` | 文档评论 |
 | `chat.py` | 建群、拉人、解散群、读写群公告 |
 | `forward.py` | 转发、合并转发、撤回 |
+| `recall_message.py` | 撤回机器人自己发的消息（24 小时内） |
+| `send_outage_notice.py` | 发断线恢复通知，先撤回上一条，飞书里只留最新一条 |
 | `read_history.py` | 读聊天记录 |
 | `wiki.py` / `drive.py` / `bitable.py` | 知识库、云盘、多维表格 |
 | `check_scopes.py` | 检查应用开了哪些权限 |
 | `hooks/` | 两个 hook 的脚本和 worker prompt |
 | `systemd/` | systemd 服务模板和安装脚本 |
-| `test_feishu_bridge.py` / `test_gateway.py` / `test_watchdog.sh` | 单元测试和看门狗的沙盒测试 |
 | `research/feishu-muse-skill-draft.md` | 给 worker 用的操作手册草稿，包括脚本用法和飞书接口的各种坑 |
 
 ## 安全
@@ -216,22 +219,6 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 ## 参与贡献
 
 欢迎提 issue 和 Pull Request，流程和要求见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要公开发 issue。
-
-### 运行测试
-
-```bash
-./.venv/bin/python -m unittest test_feishu_bridge test_gateway
-```
-
-单元测试只用假数据，不会调用真实的飞书接口。
-
-看门狗有单独的沙盒测试，会用替身代替 `systemctl` 和 `curl`，状态文件都放在临时目录，不会碰真实服务：
-
-```bash
-bash test_watchdog.sh
-```
-
-它需要 bash、jq、GNU date 和 Muse 的 hook runtime（默认 `~/hooks/runtime/hatch_hook_runtime.sh`，可以用 `HATCH_HOOK_RUNTIME` 指定），所以要在部署了 Muse hook 的机器上跑。
 
 ## 常见问题
 
@@ -279,3 +266,7 @@ bash test_watchdog.sh
 ## LINUX DO社区
 
 感谢[Linux.do](https://linux.do/)社区的支持。
+
+## NodeLoc社区
+
+感谢[NodeLoc](https://www.nodeloc.com/)社区的支持。

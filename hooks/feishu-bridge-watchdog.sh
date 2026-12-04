@@ -12,16 +12,52 @@ source "$HATCH_HOOK_RUNTIME"
 BRIDGE="${BRIDGE:-${FEISHU_BRIDGE_DIR:-$HOME/workspace/feishu-muse-bridge}}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 FAILED=""
+UNIT_WAS_MISSING=0
+UNIT_REINSTALLED=0
+VM_REPLACED_EPISODE=0
+
+# ---- 重启前快照（虚拟机被替换的判断依据）----
+# 网关启动时会先把 wss_status.json 写成未连接（last_heartbeat_at=0），
+# 所以必须在 fix_unit 启动服务之前把旧心跳记下来；否则断线时长无从估计。
+# PRE_HB_MS：旧 last_heartbeat_at（毫秒，0=缺失/被清零）；
+# PRE_HB_MTIME：旧心跳文件的最后修改时间（秒，0=文件不存在）。
+PRE_HB_MS="0"
+PRE_HB_MTIME="0"
+if [[ -f "$BRIDGE/wss_status.json" ]]; then
+  PRE_HB_MS=$(jq -r '.last_heartbeat_at // 0' "$BRIDGE/wss_status.json" 2>/dev/null || echo "0")
+  PRE_HB_MTIME=$(stat -c %Y "$BRIDGE/wss_status.json" 2>/dev/null || echo "0")
+fi
+case "$PRE_HB_MS" in ''|*[!0-9-]*) PRE_HB_MS="0" ;; esac
+case "$PRE_HB_MTIME" in ''|*[!0-9-]*) PRE_HB_MTIME="0" ;; esac
+
+# 估计断线开始的秒时间戳：优先用重启前的心跳（网关每 30 秒刷新一次，
+# 误差在 30 秒内）；心跳被清零/缺失时退到文件的最后修改时间（网关断线
+# 或退出前最后一次写文件的时间）；都拿不到返回 0（无法估计，不编数字）。
+estimate_disconnect_epoch() {
+  if [[ "$PRE_HB_MS" -gt 0 ]]; then
+    echo $((PRE_HB_MS / 1000))
+    return
+  fi
+  if [[ "$PRE_HB_MTIME" -gt 0 ]]; then
+    echo "$PRE_HB_MTIME"
+    return
+  fi
+  echo 0
+}
 
 fix_unit() {
   local unit="$1" svc="$2"
   if [[ ! -f "$SYSTEMD_DIR/$unit" ]]; then
+    # /etc 下的 unit 文件只会在虚拟机被替换时消失：这就是断线发生在
+    # 看门狗停跑期间的信号（本轮之前没有任何 FAILED 轮询能观测到它）。
+    UNIT_WAS_MISSING=1
     if [[ -f "$BRIDGE/systemd/$unit" ]]; then
       # unit 是模板（@BRIDGE_DIR@ 占位符），先渲染再安装，不要直接 cp
       sed "s|@BRIDGE_DIR@|$BRIDGE|g" "$BRIDGE/systemd/$unit" > "/tmp/$unit" 2>/dev/null || { FAILED="$FAILED $svc:unit-render-failed"; return; }
       cp "/tmp/$unit" "$SYSTEMD_DIR/$unit" 2>/dev/null || { FAILED="$FAILED $svc:unit-copy-failed"; return; }
       systemctl daemon-reload 2>/dev/null || { FAILED="$FAILED $svc:daemon-reload-failed"; return; }
       systemctl enable "$unit" >/dev/null 2>&1 || true
+      UNIT_REINSTALLED=1
       log "feishu watchdog: reinstalled missing unit $unit"
     else
       FAILED="$FAILED $svc:unit-missing-no-canonical-copy"
@@ -122,6 +158,19 @@ if [[ -n "$FAILED" ]]; then
     OUTAGE_SINCE="$NOW"
     EP_CAUSE="$FIRST_CAUSE"
     NOTIFIED="false"
+    if [[ "$UNIT_WAS_MISSING" == "1" ]]; then
+      # 本轮重装过 unit：虚拟机被替换过，断线早在本轮之前就开始了。
+      # 把 episode 起点回拨到最后一次心跳，避免把几十分钟的断线算成几十秒；
+      # 原因也如实记为 vm-replaced（不是本轮才观测到的 wss-stale）。
+      EST_START=$(estimate_disconnect_epoch)
+      if [[ "$EST_START" -gt 0 && "$EST_START" -lt "$NOW" ]]; then
+        OUTAGE_SINCE="$EST_START"
+        EP_CAUSE="vm-replaced"
+        if [[ $((NOW - EST_START)) -gt 60 ]]; then
+          VM_REPLACED_EPISODE=1
+        fi
+      fi
+    fi
   fi
   DOWNTIME=$((NOW - OUTAGE_SINCE))
   if [[ $((NOW - LAST)) -lt 600 ]]; then
@@ -129,7 +178,14 @@ if [[ -n "$FAILED" ]]; then
     silent "feishu watchdog still failing (throttled)" "$(jq -cn --arg failed "$FAILED" --argjson downtime "$DOWNTIME" --arg cause "$EP_CAUSE" \
       '{failed: $failed, recovered: false, downtime_seconds: $downtime, cause: $cause}')"
   fi
-  save_episode "$OUTAGE_SINCE" "$EP_CAUSE" "true" "$NOW"
+  if [[ "$VM_REPLACED_EPISODE" == "1" ]]; then
+    # 虚拟机被替换、断线早已超过 60 秒：仍 wake still-down 让 agent 检查，
+    # 但 NOTIFIED 保持 false——still-down worker 按规则不打扰用户，
+    # 下一轮确认恢复后由恢复分支补发一次通知，用户只会收到恢复那一条。
+    save_episode "$OUTAGE_SINCE" "$EP_CAUSE" "false" "$NOW"
+  else
+    save_episode "$OUTAGE_SINCE" "$EP_CAUSE" "true" "$NOW"
+  fi
   wake "feishu bridge watchdog: recovery failed" "$(jq -cn --arg failed "$FAILED" --argjson downtime "$DOWNTIME" --arg cause "$EP_CAUSE" \
     '{failed: $failed, recovered: false, downtime_seconds: $downtime, cause: $cause}')"
 fi
@@ -149,6 +205,23 @@ if [[ "$OUTAGE_SINCE" != "0" ]]; then
   clear_episode "$LAST"
   silent "feishu bridge recovered" "$(jq -cn --argjson downtime "$DOWNTIME" --arg cause "$EP_CAUSE" \
     '{recovered: true, downtime_seconds: $downtime, cause: $cause}')"
+fi
+
+# 虚拟机被替换、但本轮检查已全部通过（网关已重连）：断线发生在看门狗
+# 停跑期间，没有任何 FAILED 轮询打开过 episode，上面恢复分支跑不到。
+# 用重启前的心跳估计断线时长，超过 60 秒就补发一次恢复通知（附回补结果）；
+# 不超过 60 秒，或估计不出来（心跳与文件时间都拿不到），则静默，不编数字。
+if [[ "$UNIT_REINSTALLED" == "1" && "$OUTAGE_SINCE" == "0" ]]; then
+  EST_START=$(estimate_disconnect_epoch)
+  if [[ "$EST_START" -gt 0 && "$EST_START" -lt "$NOW" ]]; then
+    DOWNTIME=$((NOW - EST_START))
+    if [[ "$DOWNTIME" -gt 60 ]]; then
+      BACKFILL_JSON=$(read_backfill)
+      clear_episode "$LAST"
+      wake "feishu bridge recovered" "$(jq -cn --argjson downtime "$DOWNTIME" --arg cause "vm-replaced" --argjson backfill "$BACKFILL_JSON" \
+        '{recovered: true, downtime_seconds: $downtime, cause: $cause, backfill: $backfill}')"
+    fi
+  fi
 fi
 
 silent "feishu bridge healthy"

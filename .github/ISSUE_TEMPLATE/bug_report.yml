@@ -32,7 +32,7 @@ body:
     attributes:
       label: 版本
       description: release 版本号或 commit
-      placeholder: v0.1.0
+      placeholder: v0.1.1
   - type: input
     id: env
     attributes:

@@ -28,7 +28,7 @@
 | 长回复走卡片 | 长报告、含代码/表格的回复 | `send_card.py`（`auto` 模式：含代码围栏或表格才用卡片） | 已验证 |
 | 群公告 / 群管理 | 群聊场景 | `chat.py`（公告读写、建群/加人/解散） | 已建，待权限开通后实测（建群需 `im:chat:create`） |
 | 转发消息 | “把这条转发给我” | `forward.py`（forward / merge-forward / recall） | 已验证 |
-| @ 与回复处理 | 群聊 @ 转发、私聊 @ | `mention.py` + `feishu_util.py`（分块/链接规范化/目标解析） | 已验证（单测 42 个） |
+| @ 与回复处理 | 群聊 @ 转发、私聊 @ | `mention.py` + `feishu_util.py`（分块/链接规范化/目标解析） | 已验证 |
 
 ## 调用流程
 
@@ -84,7 +84,6 @@
 | `chat.py` | 群公告与群管理 | 已建，待权限开通后实测 |
 | `feishu_api.py` | 共用模块：token、统一错误格式、白名单重试 | 已验证 |
 | `mention.py` / `feishu_util.py` | @ 规则 / 分块、链接规范化、目标解析 | 已验证 |
-| `test_feishu_bridge.py` / `test_gateway.py` | 单测（42 + 17 = 59 个，全部通过） | 已验证 |
 
 ## 权限清单
 

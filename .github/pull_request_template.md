@@ -6,8 +6,8 @@
 
 <!-- 跑了哪些测试，或者在飞书里怎么验证的 -->
 
-- [ ] `python -m unittest test_feishu_bridge test_gateway` 通过
-- [ ] 改了看门狗脚本时，`bash test_watchdog.sh` 通过（需要 Muse hook runtime）
+- [ ] `python -m compileall -q .` 和 shell 脚本的 `bash -n` 检查通过
+- [ ] 在飞书里实际验证过改动
 
 ## 检查
 
