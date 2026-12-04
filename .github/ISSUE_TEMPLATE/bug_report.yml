@@ -1,0 +1,40 @@
+name: 问题反馈
+description: 报告一个 bug
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: 提交前请先去掉日志和截图里的 App Secret、token、open_id、chat_id 等敏感信息。安全问题请按 SECURITY.md 私下报告。
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 实际看到的现象，以及你期望的结果
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 在飞书里发送……
+        2. 网关日志显示……
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志
+      description: gateway / queue_api / 看门狗的日志片段（请先脱敏）
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: release 版本号或 commit
+      placeholder: v0.1.0
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境
+      placeholder: Ubuntu 24.04 / Python 3.12 / systemd

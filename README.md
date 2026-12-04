@@ -1,5 +1,7 @@
 # feishu-muse-bridge
 
+[![CI](https://github.com/ysenman/feishu-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/ysenman/feishu-muse-bridge/actions/workflows/ci.yml)
+
 把飞书机器人接到 Muse 上。你可以在飞书里私聊机器人，或者在群里 @ 它，由 Muse 来回复。除了聊天，它还能收发文件、读写云文档和多维表格、建任务和提醒、管理群公告、转发消息。
 
 ## 工作方式和限制
@@ -236,6 +238,10 @@ bash test_watchdog.sh
 ```
 
 它需要 bash、jq、GNU date 和 Muse 的 hook runtime（默认 `~/hooks/runtime/hatch_hook_runtime.sh`，可以用 `HATCH_HOOK_RUNTIME` 指定），所以要在部署了 Muse hook 的机器上跑。
+
+## 参与贡献
+
+欢迎提 issue 和 Pull Request，流程和要求见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要公开发 issue。
 
 ## 免责声明
 
