@@ -1,8 +1,43 @@
+<div align="center">
+
 # feishu-muse-bridge
 
-[![CI](https://github.com/ysenman/feishu-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/ysenman/feishu-muse-bridge/actions/workflows/ci.yml)
+把飞书机器人接到 Muse 上，在飞书里私聊或 @ 机器人，由 Muse 回复
 
-把飞书机器人接到 Muse 上。你可以在飞书里私聊机器人，或者在群里 @ 它，由 Muse 来回复。除了聊天，它还能收发文件、识别 PDF 内容、发送语音消息、读写云文档和多维表格、建任务和提醒、管理群公告、转发消息。
+[![CI](https://github.com/ysenman/feishu-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/ysenman/feishu-muse-bridge/actions/workflows/ci.yml)
+[![版本](https://img.shields.io/github/v/release/ysenman/feishu-muse-bridge?label=%E7%89%88%E6%9C%AC)](https://github.com/ysenman/feishu-muse-bridge/releases)
+[![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-blue)](LICENSE)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+
+[功能](#功能) · [工作方式和限制](#工作方式和限制) · [部署](#部署) · [工作原理](#工作原理) · [常见问题](#常见问题) · [参与贡献](#参与贡献) · [反馈问题](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
+
+</div>
+
+---
+
+除了聊天，它还能收发文件、识别 PDF 内容、发送语音消息、读写云文档和多维表格、建任务和提醒、管理群公告、转发消息。
+
+## 功能
+
+| 功能 | 说明 |
+|---|---|
+| 私聊和群聊 | 私聊直接回复；群里需要 @ 机器人。可以用 `ALLOWED_OPEN_IDS` 限制使用者 |
+| 断线恢复 | 心跳检测、自动重启网关、启动时回补私聊最近 60 分钟的消息，见[断线恢复](#断线恢复) |
+| 消息队列 | 按 `message_id` 去重，丢弃 5 分钟前的消息（防止网关重启后重放），同一个群按顺序处理 |
+| 转发消息 | 先读出转发的完整内容，1.5 秒内跟着发来的消息合并处理，只回复一次 |
+| 引用回复 | 回复某条消息时，会把被引用的内容一起交给 worker |
+| 正在处理提示 | worker 开始处理时给原消息加一个 Typing 表情，回复后删掉 |
+| 长回复 | 超过 4000 字自动分段，@ 只放在第一段；短回复发文本，长回复发卡片 |
+| 图片、文件、音视频 | 可以收也可以发，单个文件上限 30MB，发送失败时改发文字提示 |
+| PDF | 收到的 PDF 下载后交给 Muse 识别内容。实测 8MB 左右的 PDF 能正常识别 |
+| 语音消息 | Muse 可以发送语音消息，飞书里能正常收到和播放 |
+| 文档 | 用飞书官方接口把 Markdown 转成文档，建好后自动分享给你；支持文档评论 |
+| 任务 | 新建（可带一个提醒，需要先设截止时间）、查询、修改、完成、子任务 |
+| 群聊 | 建群、拉人、解散群、读写群公告 |
+| 知识库、云盘、多维表格 | 知识库需要把机器人加为空间成员；知识库搜索只能用 user_access_token |
+| 聊天记录 | 读取单条消息或列出最近的消息 |
+| 权限自查 | `check_scopes.py` 按功能列出已开通和未开通的权限 |
+| 错误处理 | 统一错误格式（带 code 和 log_id），只对明确可以重试的错误码重试 |
 
 ## 工作方式和限制
 
@@ -20,49 +55,6 @@ Muse 没有给外部程序推送消息的聊天接口，也没有飞书连接器
 - Muse 可以发送语音消息，飞书里能正常收到和播放。收到的语音消息目前没有转文字，Muse 听不懂内容。需要的话可以自己接一个 STT，比如 faster-whisper。
 - 视频只能看抽出来的画面（最多 8 帧），听不到声音。
 - 目前只支持飞书国内版。`.env` 里的 `FEISHU_DOMAIN` 是预留项，代码还没有读取它。
-
-## 架构
-
-```
-飞书客户端
-  → 飞书云端
-  → gateway.py（lark-oapi 长连接，订阅 im.message.receive_v1）
-  → messages.db（SQLite 队列：去重、丢弃 5 分钟前的旧消息、同一个群按顺序处理）
-  → hook feishu-new-message（每 5 秒查队列，有新消息才唤醒 worker）
-  → Muse worker：读消息、写回复、POST /queue/<id>/reply
-  → queue_api.py（127.0.0.1:8765）→ gateway.py 发消息
-  → 飞书云端 → 用户
-```
-
-还有一个看门狗 hook `feishu-bridge-watchdog`，每 60 秒检查一次服务和长连接心跳。服务挂了它会自己重启，重启不了才唤醒 agent 处理。详见“断线恢复”一节。
-
-## 目录
-
-| 文件 | 用途 |
-|---|---|
-| `gateway.py` | 飞书长连接，收消息入队，发文本、文件、卡片 |
-| `queue_api.py` | 本机队列接口：`GET /queue/new`、`POST /queue/<id>/reply`、`/health` |
-| `muse_poll.py` | 打印队列里的消息，调试用，不调用 Muse |
-| `feishu_api.py` | 公共模块：tenant token、统一错误格式、按错误码重试 |
-| `feishu_util.py` | 回复分段、Markdown 链接处理、目标 ID 解析 |
-| `mention.py` | @ 的格式处理（文本和卡片两种写法） |
-| `fetch_resource.py` | 下载消息里的图片、文件、视频、音频 |
-| `extract_pdf.py` / `extract_video.py` | 抽取 PDF 的文字层、视频抽帧（PDF 内容识别由 Muse 完成） |
-| `send_file.py` / `send_image.py` | 发文件、视频、音频、图片（WebP 要先转 PNG） |
-| `send_card.py` | 发卡片消息，短回复发文本，长回复发卡片 |
-| `typing_indicator.py` | 在原消息上加或删 Typing 表情，表示正在处理 |
-| `create_task.py` / `task.py` | 建任务（可带一个提醒）；查询、修改、完成任务，管理子任务 |
-| `create_doc.py` | 新建文档并写入 Markdown，默认分享给你 |
-| `doc_comments.py` | 文档评论 |
-| `chat.py` | 建群、拉人、解散群、读写群公告 |
-| `forward.py` | 转发、合并转发、撤回 |
-| `read_history.py` | 读聊天记录 |
-| `wiki.py` / `drive.py` / `bitable.py` | 知识库、云盘、多维表格 |
-| `check_scopes.py` | 检查应用开了哪些权限 |
-| `hooks/` | 两个 hook 的脚本和 worker prompt |
-| `systemd/` | systemd 服务模板和安装脚本 |
-| `test_feishu_bridge.py` / `test_gateway.py` / `test_watchdog.sh` | 单元测试和看门狗的沙盒测试 |
-| `research/feishu-muse-skill-draft.md` | 给 worker 用的操作手册草稿，包括脚本用法和飞书接口的各种坑 |
 
 ## 环境要求
 
@@ -89,7 +81,7 @@ Muse 没有给外部程序推送消息的聊天接口，也没有飞书连接器
 ### 2. 安装
 
 ```bash
-git clone <仓库地址> feishu-muse-bridge
+git clone https://github.com/ysenman/feishu-muse-bridge.git
 cd feishu-muse-bridge
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
@@ -158,7 +150,24 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 
 如果你的环境没有 hook，也可以用定时任务代替：每 3 到 5 分钟调一次 `GET /queue/new`，写好回复后调 `POST /queue/<id>/reply`，请求头带上 `X-Api-Key: <QUEUE_API_KEY>`。效果一样，只是回复更慢。
 
-## 断线恢复
+## 工作原理
+
+### 架构
+
+```
+飞书客户端
+  → 飞书云端
+  → gateway.py（lark-oapi 长连接，订阅 im.message.receive_v1）
+  → messages.db（SQLite 队列：去重、丢弃 5 分钟前的旧消息、同一个群按顺序处理）
+  → hook feishu-new-message（每 5 秒查队列，有新消息才唤醒 worker）
+  → Muse worker：读消息、写回复、POST /queue/<id>/reply
+  → queue_api.py（127.0.0.1:8765）→ gateway.py 发消息
+  → 飞书云端 → 用户
+```
+
+还有一个看门狗 hook `feishu-bridge-watchdog`，每 60 秒检查一次服务和长连接心跳。服务挂了它会自己重启，重启不了才唤醒 agent 处理。见下面的[断线恢复](#断线恢复)。
+
+### 断线恢复
 
 网关进程还在，不代表长连接还连着。所以除了检查进程，还有一套心跳和回补机制：
 
@@ -169,53 +178,33 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 
 这套机制有两个限制：超过 60 分钟的消息补不回来，需要重发；看门狗和网关跑在同一台机器上，机器本身宕机或被替换时，看门狗也会停，只能等机器恢复后再补。
 
-## 功能
+### 目录
 
-| 功能 | 说明 |
+| 文件 | 用途 |
 |---|---|
-| 私聊和群聊 | 私聊直接回复；群里需要 @ 机器人。可以用 `ALLOWED_OPEN_IDS` 限制使用者 |
-| 断线恢复 | 心跳检测、自动重启网关、启动时回补私聊最近 60 分钟的消息，见上一节 |
-| 消息队列 | 按 `message_id` 去重，丢弃 5 分钟前的消息（防止网关重启后重放），同一个群按顺序处理 |
-| 转发消息 | 先读出转发的完整内容，1.5 秒内跟着发来的消息合并处理，只回复一次 |
-| 引用回复 | 回复某条消息时，会把被引用的内容一起交给 worker |
-| 正在处理提示 | worker 开始处理时给原消息加一个 Typing 表情，回复后删掉 |
-| 长回复 | 超过 4000 字自动分段，@ 只放在第一段；短回复发文本，长回复发卡片 |
-| 图片、文件、音视频 | 可以收也可以发，单个文件上限 30MB，发送失败时改发文字提示 |
-| PDF | 收到的 PDF 下载后交给 Muse 识别内容。实测 8MB 左右的 PDF 能正常识别 |
-| 语音消息 | Muse 可以发送语音消息，飞书里能正常收到和播放 |
-| 文档 | 用飞书官方接口把 Markdown 转成文档，建好后自动分享给你；支持文档评论 |
-| 任务 | 新建（可带一个提醒，需要先设截止时间）、查询、修改、完成、子任务 |
-| 群聊 | 建群、拉人、解散群、读写群公告 |
-| 知识库、云盘、多维表格 | 知识库需要把机器人加为空间成员；知识库搜索只能用 user_access_token |
-| 聊天记录 | 读取单条消息或列出最近的消息 |
-| 权限自查 | `check_scopes.py` 按功能列出已开通和未开通的权限 |
-| 错误处理 | 统一错误格式（带 code 和 log_id），只对明确可以重试的错误码重试 |
-
-## 常见问题
-
-**接口报 99991672**
-
-缺权限。先跑 `check_scopes.py` 看缺了哪项，到飞书后台开通，然后创建版本并发布。不要反复重试同一个调用。
-
-**长连接连不上，报 `SSL: WRONG_VERSION_NUMBER` 之类的错误**
-
-说明机器出网需要走 HTTPS 代理。`gateway.py` 会读取环境变量里的代理设置。用 systemd 运行时，要把 `HTTPS_PROXY` 写进 `/etc/environment`，服务从这里读环境变量。
-
-**知识库搜索或任务搜索报 99991663 / 99991672**
-
-这两个接口只接受 `user_access_token`。用 tenant token 调用，就算权限开了也会被拒，需要通过 OAuth 拿到用户 token，填到 `FEISHU_USER_ACCESS_TOKEN`。
-
-**`check_scopes.py` 显示某个权限“仅 user 身份”**
-
-同一个权限可能分别授权给 tenant 身份和 user 身份。这个项目用 tenant token 调接口，所以原则上需要 tenant 身份的授权。不过“仅 user 身份”不代表 tenant 调用一定失败，最终以实际调用结果为准。
-
-**回复被拆成了好几条**
-
-回复超过 4000 字会分段发送，这是正常的，@ 只出现在第一段。
-
-**服务挂了**
-
-先看 `systemctl status feishu-gateway feishu-queue-api`，再看 `wss_status.json` 里的 `connected` 和 `last_heartbeat_at`。看门狗 hook 每 60 秒会检查一次并尝试恢复，恢复不了才唤醒 agent。网关重启后会自动补回私聊最近 60 分钟漏掉的消息，更早的需要重发。
+| `gateway.py` | 飞书长连接，收消息入队，发文本、文件、卡片 |
+| `queue_api.py` | 本机队列接口：`GET /queue/new`、`POST /queue/<id>/reply`、`/health` |
+| `muse_poll.py` | 打印队列里的消息，调试用，不调用 Muse |
+| `feishu_api.py` | 公共模块：tenant token、统一错误格式、按错误码重试 |
+| `feishu_util.py` | 回复分段、Markdown 链接处理、目标 ID 解析 |
+| `mention.py` | @ 的格式处理（文本和卡片两种写法） |
+| `fetch_resource.py` | 下载消息里的图片、文件、视频、音频 |
+| `extract_pdf.py` / `extract_video.py` | 抽取 PDF 的文字层、视频抽帧（PDF 内容识别由 Muse 完成） |
+| `send_file.py` / `send_image.py` | 发文件、视频、音频、图片（WebP 要先转 PNG） |
+| `send_card.py` | 发卡片消息，短回复发文本，长回复发卡片 |
+| `typing_indicator.py` | 在原消息上加或删 Typing 表情，表示正在处理 |
+| `create_task.py` / `task.py` | 建任务（可带一个提醒）；查询、修改、完成任务，管理子任务 |
+| `create_doc.py` | 新建文档并写入 Markdown，默认分享给你 |
+| `doc_comments.py` | 文档评论 |
+| `chat.py` | 建群、拉人、解散群、读写群公告 |
+| `forward.py` | 转发、合并转发、撤回 |
+| `read_history.py` | 读聊天记录 |
+| `wiki.py` / `drive.py` / `bitable.py` | 知识库、云盘、多维表格 |
+| `check_scopes.py` | 检查应用开了哪些权限 |
+| `hooks/` | 两个 hook 的脚本和 worker prompt |
+| `systemd/` | systemd 服务模板和安装脚本 |
+| `test_feishu_bridge.py` / `test_gateway.py` / `test_watchdog.sh` | 单元测试和看门狗的沙盒测试 |
+| `research/feishu-muse-skill-draft.md` | 给 worker 用的操作手册草稿，包括脚本用法和飞书接口的各种坑 |
 
 ## 安全
 
@@ -224,7 +213,11 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 - `messages.db` 和 `downloads/` 里是飞书消息原文和文件，只放在自己的机器上，定期清理。
 - 删群、删文件、删记录都必须加 `--confirm` 才会执行。`chat.py` 不会删除 `FEISHU_DM_CHAT_ID` 对应的私聊；没设置这个变量时这层保护不生效，脚本会先打印警告。
 
-## 测试
+## 参与贡献
+
+欢迎提 issue 和 Pull Request，流程和要求见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要公开发 issue。
+
+### 运行测试
 
 ```bash
 ./.venv/bin/python -m unittest test_feishu_bridge test_gateway
@@ -240,9 +233,31 @@ bash test_watchdog.sh
 
 它需要 bash、jq、GNU date 和 Muse 的 hook runtime（默认 `~/hooks/runtime/hatch_hook_runtime.sh`，可以用 `HATCH_HOOK_RUNTIME` 指定），所以要在部署了 Muse hook 的机器上跑。
 
-## 参与贡献
+## 常见问题
 
-欢迎提 issue 和 Pull Request，流程和要求见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要公开发 issue。
+### 接口报 99991672
+
+缺权限。先跑 `check_scopes.py` 看缺了哪项，到飞书后台开通，然后创建版本并发布。不要反复重试同一个调用。
+
+### 长连接连不上，报 `SSL: WRONG_VERSION_NUMBER` 之类的错误
+
+说明机器出网需要走 HTTPS 代理。`gateway.py` 会读取环境变量里的代理设置。用 systemd 运行时，要把 `HTTPS_PROXY` 写进 `/etc/environment`，服务从这里读环境变量。
+
+### 知识库搜索或任务搜索报 99991663 / 99991672
+
+这两个接口只接受 `user_access_token`。用 tenant token 调用，就算权限开了也会被拒，需要通过 OAuth 拿到用户 token，填到 `FEISHU_USER_ACCESS_TOKEN`。
+
+### `check_scopes.py` 显示某个权限“仅 user 身份”
+
+同一个权限可能分别授权给 tenant 身份和 user 身份。这个项目用 tenant token 调接口，所以原则上需要 tenant 身份的授权。不过“仅 user 身份”不代表 tenant 调用一定失败，最终以实际调用结果为准。
+
+### 回复被拆成了好几条
+
+回复超过 4000 字会分段发送，这是正常的，@ 只出现在第一段。
+
+### 服务挂了
+
+先看 `systemctl status feishu-gateway feishu-queue-api`，再看 `wss_status.json` 里的 `connected` 和 `last_heartbeat_at`。看门狗 hook 每 60 秒会检查一次并尝试恢复，恢复不了才唤醒 agent。网关重启后会自动补回私聊最近 60 分钟漏掉的消息，更早的需要重发。
 
 ## 免责声明
 
@@ -259,4 +274,8 @@ bash test_watchdog.sh
 
 ## 许可证
 
-[MIT](LICENSE)
+[MIT](LICENSE) © 2026 ysenman
+
+## LINUX DO社区
+
+感谢[Linux.do](https://linux.do/)社区的支持。
