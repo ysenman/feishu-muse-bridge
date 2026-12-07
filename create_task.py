@@ -23,30 +23,15 @@ import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-import requests
-from dotenv import load_dotenv
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_api import (FeishuError, api_request, fail_error,  # noqa: E402
+                        get_tenant_access_token)
+from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv()
 
-BASE = "https://open.feishu.cn/open-apis"
 TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_ASSIGNEE = os.environ.get("FEISHU_OWNER_OPEN_ID", "").strip()  # 未设置时任务不设默认处理人
-
-
-def get_tenant_access_token() -> str:
-    resp = requests.post(
-        f"{BASE}/auth/v3/tenant_access_token/internal",
-        json={
-            "app_id": os.environ["FEISHU_APP_ID"],
-            "app_secret": os.environ["FEISHU_APP_SECRET"],
-        },
-        timeout=30,
-    )
-    data = resp.json()
-    if data.get("code") != 0:
-        print(f"get tenant_access_token failed: code={data.get('code')} msg={data.get('msg')}", file=sys.stderr)
-        sys.exit(1)
-    return data["tenant_access_token"]
 
 
 def parse_due(due_str: str) -> dict:
@@ -84,22 +69,16 @@ def main() -> None:
     if args.remind_minutes_before is not None:
         body["reminders"] = [{"relative_fire_minute": args.remind_minutes_before}]
 
-    token = get_tenant_access_token()
-    resp = requests.post(
-        f"{BASE}/task/v2/tasks",
-        params={"user_id_type": "open_id"},
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json; charset=utf-8",
-        },
-        json=body,
-        timeout=30,
-    )
-    data = resp.json()
-    if data.get("code") != 0:
-        print(f"create task failed: code={data.get('code')} msg={data.get('msg')}", file=sys.stderr)
-        sys.exit(1)
-    task = data["data"]["task"]
+    try:
+        token = get_tenant_access_token()
+    except FeishuError as e:
+        fail_error(e, "get tenant_access_token")
+    try:
+        data = api_request("POST", "/task/v2/tasks", token, "create task",
+                           params={"user_id_type": "open_id"}, body=body)
+    except FeishuError as e:
+        fail_error(e, "create task")
+    task = data["task"]
     print(f"task_guid={task.get('guid')}")
     print(f"summary={task.get('summary')}")
     if task.get("due"):

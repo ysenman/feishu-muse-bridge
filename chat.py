@@ -20,7 +20,7 @@
         [--greeting "问候语"] [--description "描述"]
     .venv/bin/python chat.py delete <chat_id> --confirm
 
-规则（已按 lark-oapi SDK 核对，参考 clawdbot-feishu）：
+规则（已按 lark-oapi SDK 与 clawdbot-feishu 提取报告第 13 节核对）：
   - 公告分两种格式，先调 docx 接口取 announcement_type 再分流：
     GET /docx/v1/chats/:chat_id/announcement
     （返回 revision_id / announcement_type / owner_id 等）。
@@ -48,7 +48,7 @@
     {"id_list": [...]}；返回 invalid_id_list / not_existed_id_list /
     pending_approval_id_list 时如实打印。
   - check_bot_in_chat：GET /im/v1/chats/:chat_id/members/is_in_chat，
-    返回 data.is_in_chat；接口报错且消息含 90003 时按 clawdbot-feishu 的规则
+    返回 data.is_in_chat；接口报错且消息含 90003 时按报告规则
     返回 in_chat=false 而不是抛错（机器人不在该群）。
   - session：建群 + 发一条文本问候语（POST /im/v1/messages，
     receive_id_type=chat_id，msg_type "text"）；问候语发送失败
@@ -90,12 +90,14 @@ import json
 import os
 import sys
 
-import requests
-from dotenv import load_dotenv
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_api import (FeishuError, api_request as _feishu_api_request,  # noqa: E402
+                        fail_error, format_error, get_tenant_access_token,
+                        permission_hint_text)
+from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv()
 
-BASE = "https://open.feishu.cn/open-apis"
 DEFAULT_USER = os.environ.get("FEISHU_OWNER_OPEN_ID", "").strip()
 # 用户与机器人的私聊会话：删群时硬拒绝，绝不允许误删。
 PROTECTED_CHAT_ID = os.environ.get("FEISHU_DM_CHAT_ID", "").strip()  # 未设置时删群保护不生效
@@ -122,69 +124,24 @@ SCOPE_HINTS = {
 }
 
 
-def fail(data: dict, action: str, scope_hint: str = "") -> None:
-    code = data.get("code")
-    msg = f"{action} failed: code={code} msg={data.get('msg')} log_id={data.get('log_id')}"
-    if data.get("error"):
-        msg += f" error={data['error']}"
-    print(msg, file=sys.stderr)
-    if code == 99991672:
-        hint = scope_hint or "im:chat:read / im:chat:update / im:chat.announcement:read / im:chat.announcement:write_only"
-        print(
-            "权限不足（99991672）：请在飞书开放平台给本应用开通以下权限并发布新版本："
-            f"{hint}",
-            file=sys.stderr,
-        )
-        violations = (data.get("error") or {}).get("permission_violations") or []
-        for v in violations:
-            print(f"  缺少权限: {v.get('permission') or v.get('subject')} ({v.get('type')})", file=sys.stderr)
-    sys.exit(1)
-
-
-def get_tenant_access_token() -> str:
-    resp = requests.post(
-        f"{BASE}/auth/v3/tenant_access_token/internal",
-        json={
-            "app_id": os.environ["FEISHU_APP_ID"],
-            "app_secret": os.environ["FEISHU_APP_SECRET"],
-        },
-        timeout=30,
-    )
-    data = resp.json()
-    if data.get("code") != 0:
-        fail(data, "get tenant_access_token")
-    return data["tenant_access_token"]
-
-
 def api_request(method: str, path: str, token: str, action: str,
                 scope_hint: str = "", params=None, body=None,
                 allow_90003_false: bool = False) -> dict:
-    """返回 data 字段；非 0 时 fail() 退出。
+    """feishu_api.api_request 的薄封装：返回 data 字段；失败时按统一格式
+    打印并退出（原 CLI 行为）。原自带 get_tenant_access_token / 请求
+    循环已删（#10 迁移）。
 
     allow_90003_false=True 时：错误消息含 90003 返回 {"_in_chat_false": True}
-    而不是退出（参考 clawdbot-feishu 的 check_bot_in_chat：机器人不在群里）。
+    而不是退出（check_bot_in_chat 的报告规则：机器人不在群里）。
     """
-    url = f"{BASE}{path}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json; charset=utf-8",
-    }
     try:
-        resp = requests.request(method, url, headers=headers,
-                                params=params, json=body, timeout=30)
-        data = resp.json()
-    except requests.RequestException as e:
-        print(f"{action} request error: {e}", file=sys.stderr)
-        sys.exit(1)
-    except ValueError:
-        print(f"{action} request error: non-JSON response (http {resp.status_code})",
-              file=sys.stderr)
-        sys.exit(1)
-    if data.get("code") != 0:
-        if allow_90003_false and "90003" in str(data.get("msg") or ""):
+        return _feishu_api_request(method, path, token, action,
+                                   scope_hint=scope_hint, params=params,
+                                   body=body)
+    except FeishuError as e:
+        if allow_90003_false and "90003" in (e.msg or ""):
             return {"_in_chat_false": True}
-        fail(data, action, scope_hint)
-    return data.get("data") or {}
+        fail_error(e, action, scope_hint=scope_hint)
 
 
 # ---------------- 公告 ----------------
@@ -318,17 +275,18 @@ def write_doc_announcement(token: str, chat_id: str, content: str) -> dict:
     if revision is None:
         print("error: 读不到当前公告 revision，无法写入旧格式公告", file=sys.stderr)
         sys.exit(1)
-    url = f"{BASE}/im/v1/chats/{chat_id}/announcement"
-    headers = {"Authorization": f"Bearer {token}",
-               "Content-Type": "application/json; charset=utf-8"}
+    last = None
     for body in ({"revision": revision, "requests": [content]},
                  {"content": content, "revision": revision}):
-        resp = requests.patch(url, headers=headers, json=body, timeout=30)
-        data = resp.json()
-        if data.get("code") == 0:
-            return data.get("data") or {}
-        last = data
-    fail(last, "write announcement (im patch)", SCOPE_HINTS["announcement"])
+        try:
+            return _feishu_api_request(
+                "PATCH", f"/im/v1/chats/{chat_id}/announcement", token,
+                "write announcement (im patch)",
+                scope_hint=SCOPE_HINTS["announcement"], body=body)
+        except FeishuError as e:
+            last = e
+    fail_error(last, "write announcement (im patch)",
+               scope_hint=SCOPE_HINTS["announcement"])
     return {}
 
 
@@ -394,7 +352,7 @@ def cmd_ann_write(args, token: str) -> None:
         write_doc_announcement(token, args.chat_id, content)
         print("write_announcement ok (doc format, full replace via im patch)")
         return
-    # docx：不支持全文替换，只追加文本块（参考 clawdbot-feishu）。
+    # docx：不支持全文替换，只追加文本块（报告第 13 节的坑）。
     data = append_text_block(token, args.chat_id, content)
     children = data.get("children") or []
     new_id = children[0].get("block_id") if children else ""
@@ -542,11 +500,15 @@ def cmd_session(args, token: str) -> None:
     try:
         message_id = send_text_message(token, chat_id, greeting)
         print(f"greeting sent message_id={message_id}")
-    except SystemExit:
+    except FeishuError as e:
         # 问候语失败不影响建群结果：群已建好，如实报告。
+        print(format_error("send message", e), file=sys.stderr)
+        if e.code == 99991672:
+            print(permission_hint_text(e.scopes, SCOPE_HINTS["message"]),
+                  file=sys.stderr)
         print(f"chat created but greeting failed: chat_id={chat_id}",
               file=sys.stderr)
-        raise
+        sys.exit(1)
 
 
 def cmd_delete(args, token: str) -> None:
@@ -648,7 +610,10 @@ def main() -> None:
     p.set_defaults(func=lambda a, t: cmd_delete(a, t))
 
     args = parser.parse_args()
-    token = get_tenant_access_token()
+    try:
+        token = get_tenant_access_token()
+    except FeishuError as e:
+        fail_error(e, "get tenant_access_token")
     args.func(args, token)
 
 

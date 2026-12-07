@@ -28,7 +28,7 @@ def main():
     if not os.path.exists(DB_PATH):
         print(f"队列还不存在：{DB_PATH}，先跑 gateway.py 并在飞书里发一条消息。")
         return
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)  # #11：与网关同款 timeout
     rows = conn.execute(
         "SELECT id, message_id, chat_id, open_id, message_type, content, created_at "
         "FROM messages WHERE status='new' ORDER BY id ASC"

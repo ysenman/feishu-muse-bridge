@@ -1,4 +1,4 @@
-"""@ 转发处理（参考 clawdbot-feishu 的 mention.ts 写的 Python 版）。
+"""@ 转发处理（clawdbot-feishu 提取报告第 15 节，mention.ts 的 Python 版）。
 
 规则（与原文一致）：
 - 解析 @ 时过滤掉机器人自身，保留 ``{open_id, name, key}``
@@ -14,6 +14,7 @@
 机器人 open_id 取环境变量 ``FEISHU_BOT_OPEN_ID``（未设置时不过滤机器人自身），
 或在调用时显式传入。
 """
+import html
 import os
 import re
 from dataclasses import dataclass
@@ -22,6 +23,23 @@ DEFAULT_BOT_OPEN_ID = os.environ.get("FEISHU_BOT_OPEN_ID", "").strip()
 BOT_OPEN_ID = DEFAULT_BOT_OPEN_ID  # 未设置时不过滤机器人自身
 
 AT_TAG_RE = re.compile(r'<at\s+user_id="([^"]+)">(.*?)</at>', re.DOTALL)
+
+# L5：open_id 只允许字母/数字/下划线；字面量 "all" 另行处理
+#（format_mention_all_*），这里出现即非法——否则 <at user_id="all">
+# 会被飞书解析成 @所有人。
+OPEN_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _validate_open_id(open_id: str) -> str:
+    """校验单个用户的 open_id，非法时抛 ValueError。"""
+    if not open_id or open_id == "all" or not OPEN_ID_RE.match(open_id):
+        raise ValueError(f"invalid open_id for @ mention: {open_id!r}")
+    return open_id
+
+
+def _escape_name(name: str) -> str:
+    """转义 @ 显示名里的 <>&"'，防止 </at> 截断标签或注入假 @所有人。"""
+    return html.escape(name, quote=True)
 
 
 @dataclass
@@ -101,7 +119,8 @@ def parse_at_tags_from_text(text: str) -> list:
 
 
 def format_mention_for_text(target: MentionTarget) -> str:
-    return f'<at user_id="{target.open_id}">{target.display_name()}</at>'
+    _validate_open_id(target.open_id)
+    return f'<at user_id="{target.open_id}">{_escape_name(target.display_name())}</at>'
 
 
 def format_mention_all_for_text() -> str:
@@ -109,6 +128,7 @@ def format_mention_all_for_text() -> str:
 
 
 def format_mention_for_card(target: MentionTarget) -> str:
+    _validate_open_id(target.open_id)
     return f"<at id={target.open_id}></at>"
 
 
@@ -116,9 +136,21 @@ def format_mention_all_for_card() -> str:
     return "<at id=all></at>"
 
 
+def _valid_targets(targets) -> list:
+    """过滤掉 open_id 非法的目标（L5），其余原样保留。"""
+    valid = []
+    for t in targets or []:
+        try:
+            _validate_open_id(t.open_id)
+        except (ValueError, AttributeError):
+            continue
+        valid.append(t)
+    return valid
+
+
 def build_mentioned_message(targets, message: str) -> str:
-    """文本消息：在正文前拼 @ 标签（无目标时原样返回）。"""
-    targets = list(targets or [])
+    """文本消息：在正文前拼 @ 标签（无目标时原样返回；非法目标被丢弃）。"""
+    targets = _valid_targets(targets)
     if not targets:
         return message
     parts = [format_mention_for_text(t) for t in targets]
@@ -126,8 +158,8 @@ def build_mentioned_message(targets, message: str) -> str:
 
 
 def build_mentioned_card_content(targets, message: str) -> str:
-    """卡片内容：在正文前拼卡片 @ 标签（无目标时原样返回）。"""
-    targets = list(targets or [])
+    """卡片内容：在正文前拼卡片 @ 标签（无目标时原样返回；非法目标被丢弃）。"""
+    targets = _valid_targets(targets)
     if not targets:
         return message
     parts = [format_mention_for_card(t) for t in targets]

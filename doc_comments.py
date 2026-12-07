@@ -37,7 +37,8 @@ document_id，file_type=docx）：
                         "text_run": {"text": "..."}}]}}
                      ——注意回复元素的 type 是 "text_run"（不是
                        "text"），实测 hermes-agent 同款写法；
-                       SDK 1.9.0 已暴露创建回复接口。但全文评论（is_whole=true）
+                       SDK 1.9.0 已暴露创建回复接口（报告撰写时未
+                       暴露，现已可用）。但全文评论（is_whole=true）
                        不支持回复，服务端会报错，只有局部评论能被回复。
     更新回复  PUT    /drive/v1/files/:file_token/comments/:comment_id/replies/:reply_id
                      body {"content": {"elements": [...]}}
@@ -62,54 +63,26 @@ import json
 import os
 import sys
 
-import requests
-from dotenv import load_dotenv
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_api import (FeishuError, api_request as _feishu_api_request,  # noqa: E402
+                        fail_error, get_tenant_access_token)
+from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv()
 
-BASE = "https://open.feishu.cn/open-apis"
 DEFAULT_PAGE_SIZE = 50
 
 
-def fail(data: dict, what: str) -> None:
-    code = data.get("code")
-    print(
-        f"{what} failed: code={code} msg={data.get('msg')} log_id={data.get('log_id')}",
-        file=sys.stderr,
-    )
-    if code == 99991672:
-        violations = (data.get("error") or {}).get("permission_violations") or []
-        for v in violations:
-            print(f"  缺少权限: {v.get('permission')} ({v.get('type')})", file=sys.stderr)
-        if not violations:
-            print("  缺少权限：飞书未在返回中指明具体权限名，"
-                  "请在飞书开放平台后台核对应用权限。", file=sys.stderr)
-    sys.exit(1)
-
-
-def get_tenant_access_token() -> str:
-    resp = requests.post(
-        f"{BASE}/auth/v3/tenant_access_token/internal",
-        json={
-            "app_id": os.environ["FEISHU_APP_ID"],
-            "app_secret": os.environ["FEISHU_APP_SECRET"],
-        },
-        timeout=30,
-    )
-    data = resp.json()
-    if data.get("code") != 0:
-        fail(data, "get tenant_access_token")
-    return data["tenant_access_token"]
-
-
-def api(headers: dict, method: str, url: str, params: dict | None = None,
+def api(token: str, method: str, path: str, params: dict | None = None,
         payload: dict | None = None, what: str = "api call") -> dict:
-    resp = requests.request(method, url, headers=headers, params=params,
-                            json=payload, timeout=60)
-    data = resp.json()
-    if data.get("code") != 0:
-        fail(data, what)
-    return data
+    """feishu_api.api_request 的薄封装：返回 data 字段；失败时按统一格式
+    打印并退出（原 CLI 行为）。原自带 get_tenant_access_token / 请求
+    循环已删（#10 迁移）。"""
+    try:
+        return _feishu_api_request(method, path, token, what,
+                                   params=params, body=payload, timeout=60)
+    except FeishuError as e:
+        fail_error(e, what)
 
 
 def text_element(text: str) -> dict:
@@ -229,13 +202,12 @@ def main() -> None:
     p_dr.add_argument("reply_id")
 
     args = parser.parse_args()
-    token = get_tenant_access_token()
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json; charset=utf-8",
-    }
+    try:
+        token = get_tenant_access_token()
+    except FeishuError as e:
+        fail_error(e, "get tenant_access_token")
     params = {"file_type": args.file_type}
-    base = f"{BASE}/drive/v1/files/{args.doc_id}/comments"
+    base = f"/drive/v1/files/{args.doc_id}/comments"
 
     if args.action == "list":
         if args.whole:
@@ -245,8 +217,7 @@ def main() -> None:
         params["page_size"] = args.page_size
         if args.page_token:
             params["page_token"] = args.page_token
-        data = api(headers, "GET", base, params=params, what="list comments")
-        body = data.get("data") or {}
+        body = api(token, "GET", base, params=params, what="list comments")
         items = body.get("items") or []
         if args.json:
             print(json.dumps(body, ensure_ascii=False, indent=2))
@@ -259,10 +230,9 @@ def main() -> None:
             print_comment(item)
 
     elif args.action == "get":
-        data = api(headers, "GET", f"{base}/{args.comment_id}",
-                   params=params, what="get comment")
         # get 的 data 本身就是评论对象（无 comment 包裹层）。
-        comment = data.get("data") or {}
+        comment = api(token, "GET", f"{base}/{args.comment_id}",
+                      params=params, what="get comment")
         if args.json:
             print(json.dumps(comment, ensure_ascii=False, indent=2))
             return
@@ -272,10 +242,9 @@ def main() -> None:
         # 创建评论走官方 /comments 接口：reply_list 包裹，元素 type 为 text_run。
         payload = {"reply_list": {"replies": [
             {"content": {"elements": [text_element(args.text)]}}]}}
-        data = api(headers, "POST", base, params=params, payload=payload,
-                   what="create comment")
         # create 的 data 本身就是评论对象（无 comment 包裹层）。
-        comment = data.get("data") or {}
+        comment = api(token, "POST", base, params=params, payload=payload,
+                      what="create comment")
         if args.json:
             print(json.dumps(comment, ensure_ascii=False, indent=2))
             return
@@ -284,12 +253,11 @@ def main() -> None:
 
     elif args.action == "update":
         payload = {"is_solved": True if args.solved else False}
-        data = api(headers, "PATCH", f"{base}/{args.comment_id}",
-                   params=params, payload=payload, what="update comment")
+        api(token, "PATCH", f"{base}/{args.comment_id}",
+            params=params, payload=payload, what="update comment")
         # patch 的 data 只是一个字符串；重新 get 一次展示最新状态。
-        data = api(headers, "GET", f"{base}/{args.comment_id}",
-                   params=params, what="get comment")
-        comment = data.get("data") or {}
+        comment = api(token, "GET", f"{base}/{args.comment_id}",
+                      params=params, what="get comment")
         if args.json:
             print(json.dumps(comment, ensure_ascii=False, indent=2))
             return
@@ -309,9 +277,8 @@ def main() -> None:
         params["page_size"] = args.page_size
         if args.page_token:
             params["page_token"] = args.page_token
-        data = api(headers, "GET", f"{base}/{args.comment_id}/replies",
+        body = api(token, "GET", f"{base}/{args.comment_id}/replies",
                    params=params, what="list comment replies")
-        body = data.get("data") or {}
         items = body.get("items") or []
         if args.json:
             print(json.dumps(body, ensure_ascii=False, indent=2))
@@ -324,10 +291,9 @@ def main() -> None:
 
     elif args.action == "create-reply":
         payload = {"content": {"elements": [text_element(args.text)]}}
-        data = api(headers, "POST", f"{base}/{args.comment_id}/replies",
-                   params=params, payload=payload, what="create comment reply")
         # create-reply 的 data 本身就是回复对象（无 reply 包裹层）。
-        reply = data.get("data") or {}
+        reply = api(token, "POST", f"{base}/{args.comment_id}/replies",
+                    params=params, payload=payload, what="create comment reply")
         if args.json:
             print(json.dumps(reply, ensure_ascii=False, indent=2))
             return
@@ -336,13 +302,13 @@ def main() -> None:
 
     elif args.action == "update-reply":
         payload = {"content": {"elements": [text_element(args.text)]}}
-        data = api(headers, "PUT",
-                   f"{base}/{args.comment_id}/replies/{args.reply_id}",
-                   params=params, payload=payload, what="update comment reply")
+        api(token, "PUT",
+            f"{base}/{args.comment_id}/replies/{args.reply_id}",
+            params=params, payload=payload, what="update comment reply")
         # update-reply 的 data 只是一个字符串；重新列出回复展示最新状态。
-        data = api(headers, "GET", f"{base}/{args.comment_id}/replies",
+        body = api(token, "GET", f"{base}/{args.comment_id}/replies",
                    params=params, what="list comment replies")
-        items = (data.get("data") or {}).get("items") or []
+        items = body.get("items") or []
         reply = next((r for r in items
                       if str(r.get("reply_id")) == str(args.reply_id)), {})
         if args.json:
@@ -352,7 +318,7 @@ def main() -> None:
         print_reply(reply)
 
     elif args.action == "delete-reply":
-        api(headers, "DELETE",
+        api(token, "DELETE",
             f"{base}/{args.comment_id}/replies/{args.reply_id}",
             params=params, what="delete comment reply")
         print(f"deleted reply_id={args.reply_id} (comment_id={args.comment_id})")

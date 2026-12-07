@@ -36,6 +36,15 @@ FILE_PATH = sys.argv[2] if len(sys.argv) > 2 else ""
 VIDEO_EXTS = {".mp4", ".mov"}
 AUDIO_EXTS = {".opus"}  # 飞书文件上传的音频 file_type 只认 opus
 
+# 飞书 file_type 仅认 7 种：opus / mp4 / pdf / doc / xls / ppt / stream。
+# .mp3 映射到 stream 只能当普通文件发、无法当音频播放（播放需先转 opus）。
+FILE_TYPE_MAP = {
+    ".doc": "doc", ".docx": "doc",
+    ".xls": "xls", ".xlsx": "xls",
+    ".ppt": "ppt", ".pptx": "ppt",
+    ".ogg": "opus",
+}
+
 
 def file_type_for(path: str) -> str:
     ext = os.path.splitext(path)[1].lower()
@@ -45,7 +54,9 @@ def file_type_for(path: str) -> str:
         return "mp4"
     if ext in AUDIO_EXTS:
         return "opus"
-    return ext.lstrip(".") or "pdf"
+    if ext in FILE_TYPE_MAP:
+        return FILE_TYPE_MAP[ext]
+    return "stream"
 
 
 def classify_media(path: str):
@@ -59,7 +70,7 @@ def classify_media(path: str):
 
 
 def build_fallback_text(file_name: str, size: int, reason: str) -> str:
-    """媒体发送失败时的降级文本（参考 clawdbot-feishu 的出站降级：只发文本提示）。"""
+    """媒体发送失败时的降级文本（报告第 20 节出站降级：只发文本提示）。"""
     return (f"📎 {file_name}（{size} 字节）媒体消息发送失败：{reason}。"
             "文件未发出，请重试或换一种方式发送。")
 

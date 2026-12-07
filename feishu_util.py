@@ -1,7 +1,7 @@
-"""回复分块 / Markdown 链接规范化 / 目标解析（参考 clawdbot-feishu）。
+"""回复分块 / Markdown 链接规范化 / 目标解析（提取报告第 23 节）。
 
 - 分块：``chunk_text(text, limit=4000, mode="length"|"newline")``，
-  fallback 上限 4000（参考 clawdbot-feishu）；mentions 只挂首块由调用方
+  fallback 上限 4000（报告第 23 节）；mentions 只挂首块由调用方
   用 ``mention.attach_mentions_first_chunk_only`` 实现。
 - Markdown 链接规范化：``normalize_markdown_links``，按 clawdbot
   ``text/markdown-links.ts`` 的规则移植——围栏代码块与行内代码不动；
@@ -17,7 +17,7 @@
 """
 import re
 
-DEFAULT_TEXT_CHUNK_LIMIT = 4000  # fallback 上限（参考 clawdbot-feishu）
+DEFAULT_TEXT_CHUNK_LIMIT = 4000  # fallback 上限（报告第 23 节）
 
 # --- Markdown 链接规范化（移植自 markdown-links.ts） ---
 _FENCED_CODE_RE = re.compile(r"(```[\s\S]*?```)")

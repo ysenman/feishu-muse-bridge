@@ -23,46 +23,16 @@ import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-import requests
-from dotenv import load_dotenv
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_api import (FeishuError, api_request, fail_error,  # noqa: E402
+                        get_tenant_access_token)
+from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv()
 
-BASE = "https://open.feishu.cn/open-apis"
 DEFAULT_CHAT_ID = os.environ.get("FEISHU_DM_CHAT_ID", "").strip()
 TZ = ZoneInfo("Asia/Shanghai")
 PAGE_SIZE = 50
-
-
-def fail(data: dict, what: str) -> None:
-    code = data.get("code")
-    print(
-        f"{what} failed: code={code} msg={data.get('msg')} log_id={data.get('log_id')}",
-        file=sys.stderr,
-    )
-    if code == 99991672:
-        violations = (data.get("error") or {}).get("permission_violations") or []
-        for v in violations:
-            print(f"  缺少权限: {v.get('permission')} ({v.get('type')})", file=sys.stderr)
-        if not violations:
-            print("  缺少权限：飞书未在返回中指明具体权限名，"
-                  "请在飞书开放平台后台核对应用权限。", file=sys.stderr)
-    sys.exit(1)
-
-
-def get_tenant_access_token() -> str:
-    resp = requests.post(
-        f"{BASE}/auth/v3/tenant_access_token/internal",
-        json={
-            "app_id": os.environ["FEISHU_APP_ID"],
-            "app_secret": os.environ["FEISHU_APP_SECRET"],
-        },
-        timeout=30,
-    )
-    data = resp.json()
-    if data.get("code") != 0:
-        fail(data, "get tenant_access_token")
-    return data["tenant_access_token"]
 
 
 def parse_time(text: str) -> int:
@@ -174,19 +144,20 @@ def main() -> None:
     if args.end:
         params["end_time"] = str(parse_time(args.end))
 
-    token = get_tenant_access_token()
-    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        token = get_tenant_access_token()
+    except FeishuError as e:
+        fail_error(e, "get tenant_access_token")
     items = []
     page_token = ""
     while len(items) < args.limit:
         if page_token:
             params["page_token"] = page_token
-        resp = requests.get(f"{BASE}/im/v1/messages", headers=headers,
-                            params=params, timeout=30)
-        data = resp.json()
-        if data.get("code") != 0:
-            fail(data, "list messages")
-        body = data.get("data") or {}
+        try:
+            body = api_request("GET", "/im/v1/messages", token,
+                               "list messages", params=params)
+        except FeishuError as e:
+            fail_error(e, "list messages")
         items.extend(body.get("items") or [])
         if not body.get("has_more") or not body.get("page_token"):
             break

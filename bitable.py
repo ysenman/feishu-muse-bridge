@@ -26,7 +26,7 @@
         --fields '[{"field_name": "名称", "type": 1}, {"field_name": "数量", "type": 2}]'
         在已有表格应用里新建一张表（测试用）。
 
-字段值格式（参考 clawdbot-feishu）：
+字段值格式（按 clawdbot-feishu 提取报告第 10 节）：
     文本="字符串"、数字=123、单选="选项"、多选=["A","B"]、
     日期时间=毫秒时间戳、人员=[{"id": "ou_xxx"}]、URL={"text": ..., "link": ...}。
 字段类型 id：1 文本、2 数字、3 单选、4 多选、5 日期时间、7 复选框、
@@ -48,7 +48,7 @@
     GET  /wiki/v2/spaces/get_node?token=<node_token>&obj_type=bitable
 
 注意：没有按条件筛选/排序记录、批量新建/批量更新的接口，本脚本不假装有。
-可重试错误码（参考 clawdbot-feishu）：1254607（数据未就绪）、1255040（超时）、
+可重试错误码（按提取报告）：1254607（数据未就绪）、1255040（超时）、
 1254290（限流）、1254291（写冲突），退避 350/900/1800ms，最多重试 3 次。
 
 凭证只从 .env 读（FEISHU_APP_ID / FEISHU_APP_SECRET），不打印。
@@ -70,7 +70,7 @@ from feishu_api import (BASE, FeishuError, api_request as _feishu_api_request,
 
 load_dotenv()
 
-# 可重试的飞书错误码（bitable 模块白名单，参考 clawdbot-feishu）
+# 可重试的飞书错误码（bitable 模块白名单，见提取报告第 22 节）
 RETRY_CODES = {1254607, 1255040, 1254290, 1254291}
 RETRY_BACKOFF_MS = [350, 900, 1800]
 

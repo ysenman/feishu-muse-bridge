@@ -41,7 +41,7 @@ im v1 Message 资源）：
 失败时打印飞书返回的 code/msg/log_id 并以非零退出；若报
 99991672，把缺的权限名如实记下来，不反复重试。
 
-网关侧的转发处理规则（参考 clawdbot-feishu，本脚本不改网关，只记录）：
+网关侧的转发处理规则（报告 §18，本脚本不改网关，只记录）：
 收到转发/合并转发消息时，网关应先调 getMessage 取完整内容，
 再挂 1.5 秒定时器才以合成 text 事件重新走处理（新 message_id
 后缀 :forwarded-flush:）；parentId 指向该转发消息的跟随消息会
@@ -55,54 +55,26 @@ import os
 import sys
 import uuid
 
-import requests
-from dotenv import load_dotenv
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_api import (FeishuError, api_request as _feishu_api_request,  # noqa: E402
+                        fail_error, get_tenant_access_token)
+from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv()
 
-BASE = "https://open.feishu.cn/open-apis"
 DEFAULT_CHAT_ID = os.environ.get("FEISHU_DM_CHAT_ID", "").strip()  # 未设置时须显式传 --receive-id
 
 
-def fail(data: dict, what: str) -> None:
-    code = data.get("code")
-    print(
-        f"{what} failed: code={code} msg={data.get('msg')} log_id={data.get('log_id')}",
-        file=sys.stderr,
-    )
-    if code == 99991672:
-        violations = (data.get("error") or {}).get("permission_violations") or []
-        for v in violations:
-            print(f"  缺少权限: {v.get('permission')} ({v.get('type')})", file=sys.stderr)
-        if not violations:
-            print("  缺少权限：飞书未在返回中指明具体权限名，"
-                  "请在飞书开放平台后台核对应用权限。", file=sys.stderr)
-    sys.exit(1)
-
-
-def get_tenant_access_token() -> str:
-    resp = requests.post(
-        f"{BASE}/auth/v3/tenant_access_token/internal",
-        json={
-            "app_id": os.environ["FEISHU_APP_ID"],
-            "app_secret": os.environ["FEISHU_APP_SECRET"],
-        },
-        timeout=30,
-    )
-    data = resp.json()
-    if data.get("code") != 0:
-        fail(data, "get tenant_access_token")
-    return data["tenant_access_token"]
-
-
-def api(headers: dict, method: str, url: str, params: dict | None = None,
+def api(token: str, method: str, path: str, params: dict | None = None,
         payload: dict | None = None, what: str = "api call") -> dict:
-    resp = requests.request(method, url, headers=headers, params=params,
-                            json=payload, timeout=60)
-    data = resp.json()
-    if data.get("code") != 0:
-        fail(data, what)
-    return data
+    """feishu_api.api_request 的薄封装：返回 data 字段；失败时按统一格式
+    打印并退出（原 CLI 行为）。原自带 get_tenant_access_token / 请求
+    循环已删（#10 迁移）。"""
+    try:
+        return _feishu_api_request(method, path, token, what,
+                                   params=params, body=payload, timeout=60)
+    except FeishuError as e:
+        fail_error(e, what)
 
 
 def print_message(msg: dict) -> None:
@@ -149,22 +121,20 @@ def main() -> None:
         print("error: 未指定接收方：传 --receive-id，或在 .env 里设 FEISHU_DM_CHAT_ID。",
               file=sys.stderr)
         sys.exit(1)
-    token = get_tenant_access_token()
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json; charset=utf-8",
-    }
+    try:
+        token = get_tenant_access_token()
+    except FeishuError as e:
+        fail_error(e, "get tenant_access_token")
 
     if args.action == "forward":
         params = {
             "receive_id_type": args.receive_id_type,
             "uuid": args.uuid or str(uuid.uuid4()),
         }
-        data = api(headers, "POST",
-                   f"{BASE}/im/v1/messages/{args.message_id}/forward",
+        body = api(token, "POST",
+                   f"/im/v1/messages/{args.message_id}/forward",
                    params=params, payload={"receive_id": args.receive_id},
                    what="forward message")
-        body = data.get("data") or {}
         print("forwarded:")
         print_message(body)
         if body.get("message_id"):
@@ -175,12 +145,11 @@ def main() -> None:
             "receive_id_type": args.receive_id_type,
             "uuid": args.uuid or str(uuid.uuid4()),
         }
-        data = api(headers, "POST", f"{BASE}/im/v1/messages/merge_forward",
+        body = api(token, "POST", "/im/v1/messages/merge_forward",
                    params=params,
                    payload={"receive_id": args.receive_id,
                             "message_id_list": args.message_ids},
                    what="merge forward messages")
-        body = data.get("data") or {}
         msg = body.get("message") or {}
         print("merge-forwarded:")
         print_message(msg)
@@ -189,20 +158,20 @@ def main() -> None:
             print(f"无法转发的原消息: {invalid}", file=sys.stderr)
 
     elif args.action == "get":
-        data = api(headers, "GET",
-                   f"{BASE}/im/v1/messages/{args.message_id}",
+        body = api(token, "GET",
+                   f"/im/v1/messages/{args.message_id}",
                    what="get message")
-        msg = (data.get("data") or {}).get("items") or []
+        msg = body.get("items") or []
         if isinstance(msg, list):
             msg = msg[0] if msg else {}
         if isinstance(msg, dict) and msg:
             print_message(msg)
         else:
-            print(json.dumps(data.get("data"), ensure_ascii=False, indent=2))
+            print(json.dumps(body, ensure_ascii=False, indent=2))
 
     elif args.action == "recall":
-        api(headers, "DELETE",
-            f"{BASE}/im/v1/messages/{args.message_id}",
+        api(token, "DELETE",
+            f"/im/v1/messages/{args.message_id}",
             what="recall message")
         print(f"recalled message_id={args.message_id}")
 

@@ -21,15 +21,15 @@ grant_status===1 表示已授权），按功能分组输出 bridge 用得上
 import os
 import sys
 
-import requests
-from dotenv import load_dotenv
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_api import (FeishuError, api_request, fail_error,  # noqa: E402
+                        get_tenant_access_token)
+from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv()
 
-BASE = "https://open.feishu.cn/open-apis"
-
 # bridge 用得上的权限清单（按功能分组；权限名以接口实际返回的
-# 飞书新版命名为准，旧名参考 clawdbot-feishu 的权限表）。
+# 飞书新版命名为准，旧名见 research/clawdbot-feishu-extraction-2026-12-03.md §1）。
 GROUPS = [
     ("消息", [
         ("im:message", "收发消息"),
@@ -159,54 +159,16 @@ STATUS_PENDING = "未开通"
 STATUS_UNKNOWN = "未测"
 
 
-def fail(data: dict, what: str) -> None:
-    code = data.get("code")
-    print(
-        f"{what} failed: code={code} msg={data.get('msg')} log_id={data.get('log_id')}",
-        file=sys.stderr,
-    )
-    if code == 99991672:
-        # 权限不足：把飞书指出的缺失权限如实记下来，不重试。
-        violations = (data.get("error") or {}).get("permission_violations") or []
-        for v in violations:
-            print(f"  缺少权限: {v.get('permission')} ({v.get('type')})", file=sys.stderr)
-        if not violations:
-            print("  缺少权限：飞书未在返回中指明具体权限名，"
-                  "请在飞书开放平台后台核对应用权限。", file=sys.stderr)
-    sys.exit(1)
-
-
-def get_tenant_access_token() -> str:
-    app_id = os.environ.get("FEISHU_APP_ID", "").strip()
-    app_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
-    if not app_id or not app_secret:
-        print("error: 缺少凭证：请先 cp .env.example .env 并填好 "
-              "FEISHU_APP_ID / FEISHU_APP_SECRET。", file=sys.stderr)
-        sys.exit(1)
-    resp = requests.post(
-        f"{BASE}/auth/v3/tenant_access_token/internal",
-        json={
-            "app_id": app_id,
-            "app_secret": app_secret,
-        },
-        timeout=30,
-    )
-    data = resp.json()
-    if data.get("code") != 0:
-        fail(data, "get tenant_access_token")
-    return data["tenant_access_token"]
-
-
 def main() -> None:
-    token = get_tenant_access_token()
-    resp = requests.get(
-        f"{BASE}/application/v6/scopes",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=30,
-    )
-    data = resp.json()
-    if data.get("code") != 0:
-        fail(data, "list application scopes")
+    try:
+        token = get_tenant_access_token()
+    except FeishuError as e:
+        fail_error(e, "get tenant_access_token")
+    try:
+        data = api_request("GET", "/application/v6/scopes", token,
+                           "list application scopes")
+    except FeishuError as e:
+        fail_error(e, "list application scopes")
 
     # 同一权限名可能出现两次，scope_type 分别为 tenant / user。
     # 桥用 tenant token 调接口，只有 tenant 身份的授权才算数；
@@ -215,7 +177,7 @@ def main() -> None:
     # granted: scope_name -> {scope_type: grant_status==1}（只记已授权的身份）。
     granted = {}
     seen = {}
-    for item in (data.get("data") or {}).get("scopes") or []:
+    for item in (data or {}).get("scopes") or []:
         name = item.get("scope_name")
         seen.setdefault(name, set()).add(item.get("scope_type"))
         if item.get("grant_status") == 1:
