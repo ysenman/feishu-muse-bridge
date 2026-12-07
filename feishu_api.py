@@ -1,4 +1,4 @@
-"""飞书共用 API 模块（clawdbot-feishu 提取报告第 22 节）。
+"""飞书共用 API 模块（参考 clawdbot-feishu）。
 
 供桥内各脚本 import，不改任何 CLI 行为：
 
@@ -10,7 +10,7 @@
   （doc 写入 / bitable 两处报告里的码并集），指数退避（基数 250ms、
   上限 2500ms、±20% 抖动，最多 4 次）；调用方可传自己的码表与退避表。
   不在白名单的码、99991672、网络异常一律不重试。
-- 媒体上限：``MEDIA_MAX_BYTES`` 默认 30MB（报告第 20 节 mediaMaxMb），
+- 媒体上限：``MEDIA_MAX_BYTES`` 默认 30MB（对应 clawdbot-feishu 的 mediaMaxMb），
   超限先报错，不静默失败。
 - 音视频时长：``get_media_duration_ms`` 用 ffprobe 读，失败返回 None，
   不阻塞上传。
@@ -38,12 +38,12 @@ load_dotenv()
 
 BASE = "https://open.feishu.cn/open-apis"
 
-# 可重试的飞书错误码白名单（报告第 22 节 doc/bitable 两处并集）。
+# 可重试的飞书错误码白名单（doc/bitable 两处并集）。
 # 429 限流、1254290 限流、1254291 写冲突、1255040 超时、1254607 数据未就绪。
 RETRYABLE_CODES = {429, 1254290, 1254291, 1255040, 1254607}
 PERMISSION_CODE = 99991672
 
-# 媒体默认上限 30MB（报告第 20 节 mediaMaxMb，默认 30）。
+# 媒体默认上限 30MB（对应 clawdbot-feishu 的 mediaMaxMb，默认 30）。
 MEDIA_MAX_MB = 30
 MEDIA_MAX_BYTES = MEDIA_MAX_MB * 1024 * 1024
 

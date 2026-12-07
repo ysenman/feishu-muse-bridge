@@ -9,9 +9,9 @@ if [[ ! -f "$DB" ]]; then
 fi
 
 # Latest unreplied Feishu message, as JSON: {"id":2,"message_id":"om_...","content":"...","message_type":"text"} or null
-# - 查询 status IN ('new','send_failed')：#2 的重试入口，发送失败的行会被重新唤醒。
-# - 先把认领超时（processing 且 claimed_at 超过 10 分钟，worker 已崩溃）的行放回 new（#3）。
-# P3：DB 路径经 sys.argv 传入，不插进 Python 源码（路径含单引号也不出错）；
+# - 查询 status IN ('new','send_failed')：重试入口，发送失败的行会被重新唤醒。
+# - 先把认领超时（processing 且 claimed_at 超过 10 分钟，worker 已崩溃）的行放回 new。
+# DB 路径经 sys.argv 传入，不插进 Python 源码（路径含单引号也不出错）；
 # 查询失败不再 2>/dev/null 静默成 null，而是记一条错误日志再 silent。
 PY_ERR_FILE="$(mktemp)"
 if ! NEW_JSON=$(python3 -c "
@@ -38,7 +38,7 @@ if [[ "$NEW_JSON" == "null" ]] || [[ -z "$NEW_JSON" ]]; then
 fi
 
 NEW_ID=$(printf '%s' "$NEW_JSON" | jq -r '.id')
-# P3：一次 hook_state_get 存变量、一次 jq 取全部三个字段（原来 3 次 state 读 + 4 次 jq）。
+# 一次 hook_state_get 存变量、一次 jq 取全部三个字段（原来 3 次 state 读 + 4 次 jq）。
 STATE_JSON=$(hook_state_get)
 IFS=$'\t' read -r LAST_ID LAST_AT LAST_ATTEMPTS <<< "$(printf '%s' "$STATE_JSON" | jq -r '[.last_woken_id // 0, .last_woken_at // 0, .attempts // 0] | @tsv')"
 NOW=$(date +%s)
@@ -48,7 +48,7 @@ if [[ "$NEW_ID" == "$LAST_ID" ]] && [[ $((NOW - LAST_AT)) -lt 600 ]]; then
   silent "already woke for feishu message $NEW_ID"
 fi
 
-# L7（方案 a：attempts 计数 + stuck 标记，不改行状态）：
+# attempts 计数 + stuck 标记，不改行状态：
 # 同一 id 第三次唤醒仍未离开 new/send_failed 时，payload 加 stuck: true，
 # worker 见到先跳过它、处理后面的消息，再把卡住原因报给用户。
 if [[ "$NEW_ID" == "$LAST_ID" ]]; then

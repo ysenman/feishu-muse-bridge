@@ -11,7 +11,7 @@
         不给 --type 时按常见类型逐个试，直到拿到元数据为止。
     .venv/bin/python drive.py mkdir <文件夹名> [--folder-token X]
         创建文件夹。无 --folder-token 时因机器人没有个人空间，
-        飞书大概率返回 400（见提取报告第 9 节）。
+        飞书大概率返回 400（参考 clawdbot-feishu）。
     .venv/bin/python drive.py upload <本地文件路径>
         [--folder-token X] [--import-docx]
         上传任意文件到云盘（POST /drive/v1/files/upload_all，
@@ -20,7 +20,7 @@
         .md/.markdown/.txt 等可导入文件：上传后立即创建导入
         任务（POST /drive/v1/import_tasks），把内容转成一个
         新 docx（import 的 doc_type 参数被忽略、恒为 docx，
-        见提取报告第 9 节），并轮询结果。
+        参考 clawdbot-feishu），并轮询结果。
         注意：上传得到的 file_token 用于导入时 5 分钟内有效，
         本脚本上传后立即导入，不会过期。
     .venv/bin/python drive.py move <file_token> --folder-token X [--type T]

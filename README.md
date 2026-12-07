@@ -23,7 +23,7 @@
 |---|---|
 | 私聊和群聊 | 私聊直接回复；群里需要 @ 机器人。可以用 `ALLOWED_OPEN_IDS` 限制使用者 |
 | 断线恢复 | 心跳检测、自动重启网关、启动时回补私聊最近 60 分钟的消息，见[断线恢复](#断线恢复) |
-| 消息队列 | 按 `message_id` 去重，丢弃 5 分钟前的消息（防止网关重启后重放），同一个群按顺序处理 |
+| 消息队列 | 按 `message_id` 去重，丢弃 5 分钟前的消息（防止网关重启后重放），同一个群按顺序处理。回复前先认领，发送失败会标记并重试，见[队列可靠性](#队列可靠性) |
 | 转发消息 | 先读出转发的完整内容，1.5 秒内跟着发来的消息合并处理，只回复一次 |
 | 引用回复 | 回复某条消息时，会把被引用的内容一起交给 worker |
 | 正在处理提示 | worker 开始处理时给原消息加一个 Typing 表情，回复后删掉 |
@@ -96,7 +96,7 @@ cp .env.example .env
 | `ALLOWED_OPEN_IDS` | 允许使用机器人的 open_id，多个用逗号分隔。留空表示谁都能用，不建议这样上线 |
 | `FEISHU_OWNER_OPEN_ID` | 你自己的 open_id。新建的文档默认分享给它，任务和子任务默认指派给它 |
 | `FEISHU_DM_CHAT_ID` | 你和机器人私聊的 chat_id。网关启动时靠它回补漏掉的消息，`forward.py` 和 `read_history.py` 默认用它，`chat.py` 也靠它防止误删私聊。不填就不做回补 |
-| `QUEUE_API_KEY` | 队列接口的密钥，换成一串足够长的随机字符 |
+| `QUEUE_API_KEY` | 队列接口的密钥，换成一串足够长的随机字符。留空时 `queue_api.py` 会拒绝启动；只在本机调试时才设 `QUEUE_API_ALLOW_NO_AUTH=1` 放行 |
 | `QUEUE_DB` / `QUEUE_API_HOST` / `QUEUE_API_PORT` | 默认 `messages.db`、`127.0.0.1`、`8765`，一般不用改 |
 | `DOWNLOAD_DIR` | 下载文件存放的目录，默认 `./downloads` |
 | `FEISHU_BOT_OPEN_ID`（可选） | 机器人自己的 open_id，解析 @ 时用来排除机器人。不填也能用 |
@@ -174,24 +174,36 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 - **心跳**：网关把连接状态写进 `wss_status.json`，包括是否在线、最近一次心跳和收到事件的时间，以及最近一次回补的结果。在线时每 30 秒刷新一次心跳。
 - **看门狗**：每轮检查 unit 文件、服务状态和队列接口的 `/health`，再看心跳。心跳超过 180 秒没更新，或者文件不存在，就当作断线，重启网关。
 - **断线记录**：看门狗用 hook state 记下每次断线的开始时间和原因。恢复后，如果断了超过 60 秒，会唤醒一次 worker，在飞书里告诉你断了多久、消息补回来没有。60 秒以内的断线不打扰你。一直修不好时，10 分钟内最多唤醒一次，而且修复期间不发通知，等恢复后只发一条。
-- **只留最新一条通知**：恢复通知由 `send_outage_notice.py` 发送。它会先撤回上一条断线通知再发新的，上一条的 message_id 记在 `last_outage_notice.json`（运行时状态，已在 `.gitignore` 里）。这样一天断好几次，飞书里也只留最新一条。飞书只能撤回 24 小时内发的消息，更早的旧通知会留着。
+- **只留最新一条通知**：恢复通知由 `send_outage_notice.py` 发送。它会先发新通知，发成功后再撤回上一条。上一条的 message_id 记在 `last_outage_notice.json`（运行时状态，已在 `.gitignore` 里）；撤回失败的会留在待撤回清单里，下次运行时重试。这样一天断好几次，飞书里也只留最新一条，最坏情况是新旧两条暂时并存。飞书只能撤回 24 小时内发的消息，超过的旧通知会留着，不再重试。
 - **机器被替换**：机器被替换期间看门狗也停了，恢复后看不到断线过程。这时它会发现 unit 文件不见了，重装 unit 并启动服务，再按心跳文件里最后一次心跳估算断线时长。超过 60 秒照样发恢复通知，原因记为 `vm-replaced`。
 - **启动回补**：网关每次启动时，会通过 HTTP 接口拉取私聊最近 60 分钟的消息，把断线期间漏掉的放进队列。按 `message_id` 去重；队列里 2 小时内有相同文字的消息会跳过，避免你重发过之后又回答一遍。只补私聊，不补群聊，需要先设置 `FEISHU_DM_CHAT_ID`。
 
 这套机制有两个限制：超过 60 分钟的消息补不回来，需要重发；看门狗和网关跑在同一台机器上，机器本身宕机或被替换时，看门狗也会停，只能等机器恢复后再补，断线时长也只能按最后一次心跳估算。
 
+### 队列可靠性
+
+- **认领**：worker 回复前先调用 `POST /queue/<id>/claim`，把消息标为 `processing`。重复认领同一条返回 409，避免两个 worker 各回一次。认领后 10 分钟没有回复，hook 会把它放回 `new`。
+- **先发后标**：`POST /queue/<id>/reply` 先把回复发到飞书，全部成功才标 `done`。发送失败时标 `send_failed`、把原因记进 `send_error` 列，并返回 502。hook 会重新唤醒 `send_failed` 的消息，让 worker 重试。
+- **断点续发**：长回复分块发送，已发出的块数记在 `sent_chunks`。重试时从没发出的块接着发，不会从头重发。
+- **卡住提示**：同一条消息连续唤醒 3 次还没处理完，hook 的 payload 里会带 `stuck: true`。worker 应先跳过它处理后面的消息，再把卡住的原因告诉用户。
+- **输入校验**：`reply_text` 不是字符串、为空或超过 20000 字符，`id` 不是纯数字，都返回 400。
+- **转发去重**：10 分钟内重复推送的同一条转发会被跳过。记录存在 `forwarded_flushed` 表里，网关重启后仍然有效。
+- **并发写入**：`messages.db` 使用 WAL 模式，设了 10 秒 busy_timeout，入队遇到锁冲突会重试 3 次。WAL 会多出 `messages.db-wal` 和 `messages.db-shm` 两个文件（已在 `.gitignore` 里）。备份时先执行 `PRAGMA wal_checkpoint(TRUNCATE)`，或把这两个文件一起拷走。
+- **自动清理**：网关每次启动时，会删除 30 天前已 `done` 的消息（`new`、`send_failed`、`processing` 不动），并清理 7 天前的视频抽帧目录（名字形如 `<文件名>_frames_*`，1 小时内改动过的不删）。抽帧目录也可以手动清理：`python prune_old_frames.py [--days 7] [--dry-run]`。清理消息是不可恢复的删除，需要留档的话请先备份 `messages.db`。
+
 ### 目录
 
 | 文件 | 用途 |
 |---|---|
-| `gateway.py` | 飞书长连接，收消息入队，发文本、文件、卡片 |
-| `queue_api.py` | 本机队列接口：`GET /queue/new`、`POST /queue/<id>/reply`、`/health` |
+| `gateway.py` | 飞书长连接，收消息入队，发文本、文件、卡片；启动时迁移数据库、清理旧数据 |
+| `queue_api.py` | 本机队列接口：`GET /queue/new`、`POST /queue/<id>/claim`、`POST /queue/<id>/reply`、`/health` |
 | `muse_poll.py` | 打印队列里的消息，调试用，不调用 Muse |
 | `feishu_api.py` | 公共模块：tenant token、统一错误格式、按错误码重试 |
 | `feishu_util.py` | 回复分段、Markdown 链接处理、目标 ID 解析 |
 | `mention.py` | @ 的格式处理（文本和卡片两种写法） |
-| `fetch_resource.py` | 下载消息里的图片、文件、视频、音频 |
-| `extract_pdf.py` / `extract_video.py` | 抽取 PDF 的文字层、视频抽帧（PDF 内容识别由 Muse 完成） |
+| `fetch_resource.py` | 下载消息里的图片、文件、视频、音频，边下边计数，超过 30MB 立即中止、不写盘 |
+| `extract_pdf.py` / `extract_video.py` | 抽取 PDF 的文字层、视频抽帧（PDF 内容识别由 Muse 完成）。视频抽帧的 ffprobe 限时 30 秒、ffmpeg 限时 300 秒，超时会报错退出 |
+| `prune_old_frames.py` | 清理视频抽帧产生的旧目录，网关启动时自动运行一次，也可手动运行 |
 | `send_file.py` / `send_image.py` | 发文件、视频、音频、图片（WebP 要先转 PNG） |
 | `send_card.py` | 发卡片消息，短回复发文本，长回复发卡片 |
 | `typing_indicator.py` | 在原消息上加或删 Typing 表情，表示正在处理 |
@@ -201,7 +213,7 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 | `chat.py` | 建群、拉人、解散群、读写群公告 |
 | `forward.py` | 转发、合并转发、撤回 |
 | `recall_message.py` | 撤回机器人自己发的消息（24 小时内） |
-| `send_outage_notice.py` | 发断线恢复通知，先撤回上一条，飞书里只留最新一条 |
+| `send_outage_notice.py` | 发断线恢复通知，发成功后再撤回上一条，飞书里只留最新一条 |
 | `read_history.py` | 读聊天记录 |
 | `wiki.py` / `drive.py` / `bitable.py` | 知识库、云盘、多维表格 |
 | `check_scopes.py` | 检查应用开了哪些权限 |
@@ -241,6 +253,18 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 ### 回复被拆成了好几条
 
 回复超过 4000 字会分段发送，这是正常的，@ 只出现在第一段。
+
+### `queue_api.py` 一启动就退出
+
+多半是 `.env` 里的 `QUEUE_API_KEY` 是空的。接口没有密钥就等于没有鉴权，所以默认拒绝启动。填上密钥即可；只在本机调试时，才用 `QUEUE_API_ALLOW_NO_AUTH=1` 临时放行。
+
+### 回复显示发送失败（接口返回 502）
+
+飞书那边没发出去，消息被标成 `send_failed`，原因在 `messages.db` 的 `send_error` 列。hook 会再次唤醒 worker 重试，已发出的分块不会重发。多次重试仍失败时，先看原因，常见的是权限不足或机器人不在群里。
+
+### 升级后多出 `messages.db-wal` 和 `messages.db-shm`
+
+这是 WAL 模式的正常附加文件，不要单独删除或只拷贝 `messages.db`。备份方法见[队列可靠性](#队列可靠性)。旧库里缺的列和索引，网关或 `queue_api.py` 启动时会自动补上，不需要手工迁移。
 
 ### 服务挂了
 

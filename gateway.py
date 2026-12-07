@@ -86,7 +86,7 @@ except Exception as _exc:  # noqa: BLE001 - 补丁失败时让 SDK 按原样跑
 
 
 def init_db(path: str) -> sqlite3.Connection:
-    # #11：WAL + busy_timeout + connect timeout=10，让两进程并发写
+    # WAL + busy_timeout + connect timeout=10，让两进程并发写
     # （网关入队 vs queue_api 回复标记）不再 5 秒就报 database is locked。
     # WAL 是库级持久属性，任一连接设置一次即生效；每处都设防新库漏配。
     # 注意：WAL 会产生 -wal/-shm 附加文件，备份 messages.db 时须先
@@ -117,7 +117,7 @@ def init_db(path: str) -> sqlite3.Connection:
     cols = [row[1] for row in conn.execute("PRAGMA table_info(messages)")]
     if "create_time_ms" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN create_time_ms INTEGER DEFAULT 0")
-    # 队列可靠性（#2/#3）：老库没有这几列时补上。send_error 记录最近一次
+    # 队列可靠性：老库没有这几列时补上。send_error 记录最近一次
     # 发送失败原因；sent_chunks 记录已发出的分块数（断点续发用）；
     # claimed_at 是认领时间的 epoch 秒（0 = 未认领）。
     # duplicate-column 容忍：网关与 queue_api 可能同时迁移同一库。
@@ -132,7 +132,7 @@ def init_db(path: str) -> sqlite3.Connection:
             except sqlite3.OperationalError as e:
                 if "duplicate column" not in str(e):
                     raise
-    # P2：消息表索引。hook / queue_api 的 status='new' 扫描与回补的
+    # 消息表索引。hook / queue_api 的 status='new' 扫描与回补的
     # created_at 范围查询走索引；13 行时收益为零，长期卫生用。
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_messages_status_id "
@@ -140,7 +140,7 @@ def init_db(path: str) -> sqlite3.Connection:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_messages_created_at "
         "ON messages(created_at)")
-    # L3：已 flush 的转发去重表。ForwardedCoalescer 的 _flushed 集合
+    # 已 flush 的转发去重表。ForwardedCoalescer 的 _flushed 集合
     # 只在内存里（10 分钟 TTL），网关重启后清空；此表让重启窗口内
     # 的重推仍能去重。companion/pending 状态仍只在内存里（已知限制）。
     conn.execute(
@@ -158,10 +158,10 @@ def init_db(path: str) -> sqlite3.Connection:
 
 
 def prune_old_messages(conn: sqlite3.Connection, days: int = 30) -> int:
-    """P2：清理 30 天前已 done 的消息（只删 done，new/send_failed/
+    """清理 30 天前已 done 的消息（只删 done，new/send_failed/
     processing 绝不动）。回补文本去重只看 2 小时窗口，不受影响。
     返回删除行数；调用方在网关启动时执行一次，不要放进 5 秒 hook。
-    删前须先备份 messages.db（见 P2 核查结论）。"""
+    删前须先备份 messages.db。"""
     cur = conn.execute(
         "DELETE FROM messages WHERE status='done' "
         "AND created_at < datetime('now', ?)",
@@ -275,7 +275,7 @@ def _wss_monitor_loop(ws_client, status: WssStatus, stop_event: threading.Event)
             last_conn_id = conn_id
             status.mark_connected(conn_id)
         elif not conn_id and last_conn_id:
-            # L2：_conn_id 被清空（SDK _disconnect 时清成 ""）时也要
+            # _conn_id 被清空（SDK _disconnect 时清成 ""）时也要
             # 置 disconnected，否则 connected 会卡在 True、心跳一直新鲜，
             # 看门狗永远看不到失联。SDK 每次清 _conn_id 前后都会触发
             # on_reconnecting，但监控线程补这一支防回调漏掉的极端路径。
@@ -290,7 +290,7 @@ def _wss_heartbeat_loop(status: WssStatus, stop_event: threading.Event) -> None:
         status.heartbeat()
         stop_event.wait(WSS_HEARTBEAT_INTERVAL_S)
 
-# --- 第 16 项：逐群串行队列 -----------------------------------------------
+# --- 逐群串行队列 -----------------------------------------------
 # 按 chat_id 的串行任务链（对应 clawdbot-feishu monitor.ts 的
 # createChatQueue）：同一 chat_id 的消息按提交顺序串行执行，不同
 # chat_id 各有自己的队列/工作线程，可并发；单条任务抛错只记日志，
@@ -344,7 +344,7 @@ def run_serial_per_chat(chat_id: str, fn) -> threading.Event:
     return done
 
 
-# --- 第 23 项：引用上下文 -------------------------------------------------
+# --- 引用上下文 -------------------------------------------------
 # parent_id 存在时取被引用消息拼 [Replying to: "…"]；取不到只跳过，
 # 绝不报错阻塞。引用摘要上限 200 字符，换行压成空格。
 REPLY_QUOTE_MAX_LEN = 200
@@ -421,7 +421,7 @@ def enqueue(message_id, chat_id, open_id, message_type, content, file_key="", fi
             create_time_ms=0):
     """message_id 去重：飞书重试时同一条只存一次。
 
-    #11：OperationalError（database is locked）重试 3 次、100/200/400ms
+    OperationalError（database is locked）重试 3 次、100/200/400ms
     退避并记日志；WAL + busy_timeout=10s 已能吸收短暂碰撞，这层是
     最后一道防线——重试耗尽才抛错（调用方 _chat_worker 只记日志，
     极端情况下仍可能丢消息，但比无重试时 5 秒即丢好得多）。"""
@@ -546,7 +546,7 @@ def _parse_post(data: dict) -> tuple[str, str, str]:
     return text or "[富文本消息]", image_keys[0] if image_keys else "", ""
 
 
-# --- 第 18 项：转发消息接收侧合并 -------------------------------------------
+# --- 转发消息接收侧合并 -------------------------------------------
 # 按 clawdbot-feishu bot.ts 的接收侧规则（send.ts 的 merge_forward 取数）：
 # - 转发消息（forwarded / merged_forwarded / merge_forward）先调接口
 #   读完整内容（merge_forward 时接口还返回全部子消息），再挂 1.5 秒
@@ -554,7 +554,7 @@ def _parse_post(data: dict) -> tuple[str, str, str]:
 #   {原id}:forwarded-flush:{毫秒时间戳}；
 # - 窗口内到达的跟随消息（parent_id 指向该转发消息）与之合并
 #   （"\n\n---\n\n" 连接并去重），由跟随消息本身入队，挂起的 flush 取消；
-# - flush 后 10 分钟内重推同一条转发直接跳过（L3：_flushed 带 TTL
+# - flush 后 10 分钟内重推同一条转发直接跳过（_flushed 带 TTL
 #   的已 flush 集合），防 synthetic_id 时间戳不同导致重复入队、
 #   重复回复；10 分钟后再次主动转发可正常入队；
 # - 跟随消息若先于转发消息到达（乱序），记 companion 标记（20 秒），
@@ -570,7 +570,7 @@ FORWARDED_MESSAGE_TYPES = frozenset({"forwarded", "merged_forwarded", "merge_for
 FORWARDED_COALESCE_WINDOW_MS = 1500
 FORWARDED_COMPANION_TTL_MS = 20_000
 FORWARDED_FLUSH_DEDUP_TTL_MS = 600_000  # 10 分钟
-# L3：已 flush 的转发去重 TTL。flush 后重推的同一条转发会生成新的
+# 已 flush 的转发去重 TTL。flush 后重推的同一条转发会生成新的
 # synthetic_id（带毫秒时间戳），库的 message_id 去重挡不住，会重复
 # 入队、重复回复。这里记 (chat_id, forwarded_id) → 过期时间，10 分钟
 # 内重推直接跳过；10 分钟后同一条原消息被用户再次主动转发时可正常
@@ -642,7 +642,7 @@ def fetch_forwarded_text(message_id: str, fetch_fn=None) -> tuple[str, str, str]
 
 
 class ForwardedCoalescer:
-    """转发消息的 1.5 秒合并窗口（§18 接收侧），线程安全。"""
+    """转发消息的 1.5 秒合并窗口（接收侧），线程安全。"""
 
     def __init__(self, window_ms=FORWARDED_COALESCE_WINDOW_MS,
                  companion_ttl_ms=FORWARDED_COMPANION_TTL_MS,
@@ -656,10 +656,10 @@ class ForwardedCoalescer:
         self._lock = threading.Lock()
         self._pending: dict = {}
         self._companions: dict = {}
-        # L3：已 flush 的 (chat_id, forwarded_id) -> 过期时间（毫秒）。
+        # 已 flush 的 (chat_id, forwarded_id) -> 过期时间（毫秒）。
         # 10 分钟内重推同一条转发时跳过，防重复入队、重复回复。
         self._flushed: dict = {}
-        # L3 持久化：db_conn 给定时，已 flush 记录同时写
+        # 持久化：db_conn 给定时，已 flush 记录同时写
         # forwarded_flushed 表，网关重启后仍能去重；为 None 时保持
         # 现有纯内存行为。DB 操作失败时回退到纯内存、记日志，绝不
         # 阻塞 flush。
@@ -772,7 +772,7 @@ class ForwardedCoalescer:
             if entry is None or entry["token"] != token:
                 return
             del self._pending[key]
-            # L3：10 分钟内已 flush 过同一条转发则跳过（查 + 记在同一把
+            # 10 分钟内已 flush 过同一条转发则跳过（查 + 记在同一把
             # 锁内完成，防并发两次 flush 都通过）。过期项顺手清理。
             # 内存集合是快路径；db_conn 给定时再查 forwarded_flushed
             # 表（重启后仍去重），DB 失败时回退纯内存。
@@ -969,7 +969,7 @@ def send_text(chat_id: str, text: str) -> str:
     """用 REST 客户端发文本。长连接客户端不能发消息。
 
     成功返回飞书 message_id；失败时打印后抛异常（调用方据此把消息
-    标为 send_failed 而不是 done，见 #2）。
+    标为 send_failed 而不是 done）。
     """
     client = lark.Client.builder().app_id(CONFIG.app_id).app_secret(CONFIG.app_secret).build()
     req = (
@@ -1015,7 +1015,7 @@ def _process_message(data: P2ImMessageReceiveV1, fetch_parent=None,
     if is_stale(getattr(msg, "create_time", None), int(time.time() * 1000)):
         print(f"[skip] stale message {msg.message_id} create_time={msg.create_time}")
         return
-    # 转发消息（§18 接收侧）：先读完整内容，再挂 1.5 秒窗口等跟随消息，
+    # 转发消息（接收侧）：先读完整内容，再挂 1.5 秒窗口等跟随消息，
     # 窗口结束才合成 text 事件入队；这里不立即入队。跟随消息若已先
     # 回过（乱序），直接丢弃，防父子各回一次。
     if is_forwarded_message_type(msg.message_type):
@@ -1076,7 +1076,7 @@ def main() -> None:
     # 先写一份未连接的心跳文件，看门狗在连接建立前不会误判旧状态。
     WSS_STATUS.update(connected=False, conn_id="", connected_at=0,
                       last_heartbeat_at=0, last_event_at=0)
-    # P2：启动时清理一次 30 天前已 done 的消息（只此一次，不进 5 秒
+    # 启动时清理一次 30 天前已 done 的消息（只此一次，不进 5 秒
     # hook、不新建 cron）。删前备份是运维动作，不在代码里自动备份。
     try:
         pruned = prune_old_messages(DB)

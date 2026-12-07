@@ -77,7 +77,7 @@ def api(token: str, method: str, path: str, params: dict | None = None,
         payload: dict | None = None, what: str = "api call") -> dict:
     """feishu_api.api_request 的薄封装：返回 data 字段；失败时按统一格式
     打印并退出（原 CLI 行为）。原自带 get_tenant_access_token / 请求
-    循环已删（#10 迁移）。"""
+    循环已删（已迁移到 feishu_api）。"""
     try:
         return _feishu_api_request(method, path, token, what,
                                    params=params, body=payload, timeout=60)

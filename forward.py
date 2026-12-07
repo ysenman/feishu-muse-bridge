@@ -41,7 +41,7 @@ im v1 Message 资源）：
 失败时打印飞书返回的 code/msg/log_id 并以非零退出；若报
 99991672，把缺的权限名如实记下来，不反复重试。
 
-网关侧的转发处理规则（报告 §18，本脚本不改网关，只记录）：
+网关侧的转发处理规则（本脚本不改网关，只记录）：
 收到转发/合并转发消息时，网关应先调 getMessage 取完整内容，
 再挂 1.5 秒定时器才以合成 text 事件重新走处理（新 message_id
 后缀 :forwarded-flush:）；parentId 指向该转发消息的跟随消息会
@@ -69,7 +69,7 @@ def api(token: str, method: str, path: str, params: dict | None = None,
         payload: dict | None = None, what: str = "api call") -> dict:
     """feishu_api.api_request 的薄封装：返回 data 字段；失败时按统一格式
     打印并退出（原 CLI 行为）。原自带 get_tenant_access_token / 请求
-    循环已删（#10 迁移）。"""
+    循环已删（已迁移到 feishu_api）。"""
     try:
         return _feishu_api_request(method, path, token, what,
                                    params=params, body=payload, timeout=60)

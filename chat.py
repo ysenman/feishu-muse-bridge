@@ -20,7 +20,7 @@
         [--greeting "问候语"] [--description "描述"]
     .venv/bin/python chat.py delete <chat_id> --confirm
 
-规则（已按 lark-oapi SDK 与 clawdbot-feishu 提取报告第 13 节核对）：
+规则（已按 lark-oapi SDK 与 clawdbot-feishu 核对）：
   - 公告分两种格式，先调 docx 接口取 announcement_type 再分流：
     GET /docx/v1/chats/:chat_id/announcement
     （返回 revision_id / announcement_type / owner_id 等）。
@@ -129,7 +129,7 @@ def api_request(method: str, path: str, token: str, action: str,
                 allow_90003_false: bool = False) -> dict:
     """feishu_api.api_request 的薄封装：返回 data 字段；失败时按统一格式
     打印并退出（原 CLI 行为）。原自带 get_tenant_access_token / 请求
-    循环已删（#10 迁移）。
+    循环已删（已迁移到 feishu_api）。
 
     allow_90003_false=True 时：错误消息含 90003 返回 {"_in_chat_false": True}
     而不是退出（check_bot_in_chat 的报告规则：机器人不在群里）。
@@ -352,7 +352,7 @@ def cmd_ann_write(args, token: str) -> None:
         write_doc_announcement(token, args.chat_id, content)
         print("write_announcement ok (doc format, full replace via im patch)")
         return
-    # docx：不支持全文替换，只追加文本块（报告第 13 节的坑）。
+    # docx：不支持全文替换，只追加文本块（飞书接口的限制）。
     data = append_text_block(token, args.chat_id, content)
     children = data.get("children") or []
     new_id = children[0].get("block_id") if children else ""

@@ -29,7 +29,7 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv()
 
 # bridge 用得上的权限清单（按功能分组；权限名以接口实际返回的
-# 飞书新版命名为准，旧名见 research/clawdbot-feishu-extraction-2026-12-03.md §1）。
+# 飞书新版命名为准，旧名参考 clawdbot-feishu 的权限表）。
 GROUPS = [
     ("消息", [
         ("im:message", "收发消息"),

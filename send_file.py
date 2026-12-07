@@ -70,7 +70,7 @@ def classify_media(path: str):
 
 
 def build_fallback_text(file_name: str, size: int, reason: str) -> str:
-    """媒体发送失败时的降级文本（报告第 20 节出站降级：只发文本提示）。"""
+    """媒体发送失败时的降级文本（出站降级：只发文本提示）。"""
     return (f"📎 {file_name}（{size} 字节）媒体消息发送失败：{reason}。"
             "文件未发出，请重试或换一种方式发送。")
 

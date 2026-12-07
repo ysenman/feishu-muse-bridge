@@ -20,15 +20,15 @@
        不影响文档本身。
 
 请求统一走 feishu_api.api_request（返回 data 字段，失败抛
-FeishuError；#10 迁移，原自带 get_tenant_access_token / api_call
+FeishuError；已迁移，原自带 get_tenant_access_token / api_call
 已删）。api_request 的默认重试码表含 429、1254290、1254291、
 1255040、1254607，最多重试 4 次，指数退避。
 
-降级与重试（按 clawdbot-feishu 提取报告）：
+降级与重试（参考 clawdbot-feishu）：
     - convert 失败时回退到手拼块（# / ## / - / 段落四种）；
     - convert 成功但返回 0 个块时直接报错；
     - 整批写入失败则逐个重试；
-    - #4 幂等：每批带确定性 client_token（uuid5 doc_id:batch:<批号>），
+    - 幂等：每批带确定性 client_token（uuid5 doc_id:batch:<批号>），
       逐个回退时每块用自己的 token（uuid5 doc_id:block:<全局序号>），
       绝不复用批 token；回退前先 GET children 读回顶层块，
       按内容指纹做多重集合比对、只补缺失块（见 write_blocks），
@@ -73,20 +73,20 @@ READONLY_FIELDS = {"block_id", "parent_id", "comment_ids"}
 
 
 def _batch_client_token(doc_id: str, batch_index: int) -> str:
-    """#4：每批的确定性幂等 token；同一批重试用同一 URL/token，
+    """每批的确定性幂等 token；同一批重试用同一 URL/token，
     服务端去重。"""
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{doc_id}:batch:{batch_index}"))
 
 
 def _block_client_token(doc_id: str, global_index: int) -> str:
-    """#4：逐个回退时每块自己的幂等 token（global_index 为 1 起的
+    """逐个回退时每块自己的幂等 token（global_index 为 1 起的
     全局序号）。绝不能复用批 token——请求体不同，复用等于没去重，
     反而可能把单块请求误判成已执行的整批。"""
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{doc_id}:block:{global_index}"))
 
 
 def get_top_level_blocks(token: str, doc_id: str) -> list:
-    """#4：GET 文档根块的 children，完整分页返回顶层块的实际 items。
+    """GET 文档根块的 children，完整分页返回顶层块的实际 items。
 
     只返回顶层块（嵌套 children 不展开、不计入）；返回 data.items
     （兼容 children 键）。读不到时抛 FeishuError，调用方据此决定
@@ -110,7 +110,7 @@ def get_top_level_blocks(token: str, doc_id: str) -> list:
 
 
 def get_top_level_block_count(token: str, doc_id: str) -> int:
-    """#4：复用 get_top_level_blocks，只数顶层块数。"""
+    """复用 get_top_level_blocks，只数顶层块数。"""
     return len(get_top_level_blocks(token, doc_id))
 
 
@@ -175,7 +175,7 @@ def _prune_empty(obj):
 
 
 def _block_fingerprint(block: dict):
-    """#4：块的内容指纹，返回 (block_type, kind, value)，不可指纹时
+    """块的内容指纹，返回 (block_type, kind, value)，不可指纹时
     返回 None。
 
     - 有文本：(block_type, "text", 归一化文本)。文本相同的块指纹
@@ -287,7 +287,7 @@ def write_blocks(token: str, doc_id: str, blocks: list) -> tuple:
     """分批写入顶层块；整批失败时先读回指纹比对、只补缺失块。
 
     返回 (written, failed_list)：written 为成功块数，failed_list 为
-    失败块的全局序号（1 起）列表。#4 规则：
+    失败块的全局序号（1 起）列表。规则：
     - 每批 POST 带确定性 client_token（uuid5 doc_id:batch:<批号>），
       经 api_request 的 params 传入；
     - 整批失败后先 GET children 读回顶层块：若数量已包含本批
@@ -515,7 +515,7 @@ def main() -> None:
     written, failed = write_blocks(token, doc_id, blocks)
     print(f"total blocks written: {written}/{len(blocks)}")
     if failed:
-        # #4：有失败块即非零退出并列出失败块序号，不再“写了 48/50
+        # 有失败块即非零退出并列出失败块序号，不再“写了 48/50
         # 也当成功分享”。
         print(f"error: {len(failed)} 个块写入失败，块序号：{failed}",
               file=sys.stderr)

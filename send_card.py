@@ -10,7 +10,7 @@ auto 规则：短文本（约 500 字以内，且无标题/列表/代码围栏�
 普通文本消息（msg_type "text"）；长回复，或含标题/列表/代码
 围栏，走 interactive 卡片。--mode text/card 可强制指定。
 
-发送前统一处理（提取报告第 15、23 节）：
+发送前统一处理：
 - Markdown 链接规范化（feishu_util.normalize_markdown_links）；
 - 文本模式按 4000 字 fallback 分块（newline 模式），@ 只挂首块；
 - 卡片模式的 @（卡片格式 ``<at id=...>``）只挂首个 markdown 元素；

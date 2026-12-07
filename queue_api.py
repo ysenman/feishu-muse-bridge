@@ -9,12 +9,12 @@
 注意：本机测试用 127.0.0.1 即可。Muse 云端要调到它，必须放到公网 HTTPS
 后面并加鉴权，不要把无鉴权的接口暴露到公网。
 reply 接口先把回复发回飞书，全部成功后才把消息标记 done；
-发送失败时标 send_failed 并记原因，返回 502（可重试，见 #2）。
-发之前先认领：POST /queue/<id>/claim（#3，重复认领返回 409）。
-回复接口按顺序校验输入（L6）：Content-Length/JSON 解析失败、
+发送失败时标 send_failed 并记原因，返回 502（可重试）。
+发之前先认领：POST /queue/<id>/claim（重复认领返回 409）。
+回复接口按顺序校验输入：Content-Length/JSON 解析失败、
 reply_text 非字符串/空/超 20000 字符、id 非纯数字都返回 400。
 
-回复发送前统一处理（提取报告第 15、23 节）：
+回复发送前统一处理：
 - Markdown 链接规范化（feishu_util.normalize_markdown_links）；
 - 按 4000 字 fallback、newline 模式分块，多块依次发送；
 - payload 可带 ``mentions``（[{"open_id": ..., "name": ...}]），
@@ -56,8 +56,8 @@ HOST = os.environ.get("QUEUE_API_HOST", "127.0.0.1")
 PORT = int(os.environ.get("QUEUE_API_PORT", "8765"))
 API_KEY = os.environ.get("QUEUE_API_KEY", "")
 
-# 回复最长 20000 字符（L6）；认领超过 10 分钟未完成视为 worker 已崩溃，
-# 由 hook 脚本放回 new（#3，与 hook 的 10 分钟唤醒节流窗口一致）。
+# 回复最长 20000 字符；认领超过 10 分钟未完成视为 worker 已崩溃，
+# 由 hook 脚本放回 new（与 hook 的 10 分钟唤醒节流窗口一致）。
 MAX_REPLY_CHARS = 20000
 CLAIM_TIMEOUT_SECS = 600
 
@@ -66,7 +66,7 @@ _MIGRATE_LOCK = threading.Lock()
 
 
 def ensure_columns(conn):
-    """#2/#3 新增列的迁移：gateway.init_db 也做同样检查，这里是
+    """新增列的迁移：gateway.init_db 也做同样检查，这里是
     queue_api 直连旧库时的兜底，否则 UPDATE 新列会报错。
     锁 + duplicate-column 容忍：多线程并发请求时两个连接可能同时
     看到列缺失、同时 ALTER（实测会报 duplicate column）。"""
@@ -87,7 +87,7 @@ def ensure_columns(conn):
 
 
 def _connect():
-    # #11：与 gateway.init_db 同款 timeout=10（WAL 是库级持久属性，
+    # 与 gateway.init_db 同款 timeout=10（WAL 是库级持久属性，
     # 任一连接设置一次即生效；这里只补 timeout，journal_mode 由网关设）。
     conn = sqlite3.connect(DB_PATH, timeout=10)
     ensure_columns(conn)
@@ -123,7 +123,7 @@ def build_reply_chunks(reply_text: str, mentions) -> list:
 
 
 def send_reply_to_feishu(chat_id: str, chunks, start: int = 0) -> tuple:
-    """从第 start 块起依次发出各分块（断点续发，#2）。
+    """从第 start 块起依次发出各分块（断点续发）。
 
     返回 (sent_all, sent_count, error_text)，其中 sent_count 是绝对
     块数（start + 本次实际发出的块数），失败时调用方把它写库，
@@ -155,7 +155,7 @@ def send_reply_to_feishu(chat_id: str, chunks, start: int = 0) -> tuple:
 
 class Handler(BaseHTTPRequestHandler):
     def _auth(self):
-        # L1：空 key 时启动即拒绝（见 __main__），这里只在显式放行
+        # 空 key 时启动即拒绝（见 __main__），这里只在显式放行
         # QUEUE_API_ALLOW_NO_AUTH=1 时才返回 True；比较用
         # hmac.compare_digest（常量时间比较）。
         if not API_KEY:
@@ -180,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
         conn = _connect()
         try:
             if path == "/queue/new":
-                # 待处理 = 未回复 + 发送失败待重试的（#2 的重试入口在 hook；
+                # 待处理 = 未回复 + 发送失败待重试的（重试入口在 hook；
                 # 这里列出 send_failed 是为了让 worker 能看到失败行）。
                 cur = conn.execute(
                     "SELECT * FROM messages WHERE status IN ('new', 'send_failed') "
@@ -193,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_json_body(self):
         """读并解析 POST body。失败返回 (None, error_obj)；成功返回
-        (payload, None)。L6：Content-Length 与 JSON 解析都包 try。"""
+        (payload, None)。Content-Length 与 JSON 解析都包 try。"""
         try:
             length = int(self.headers.get("Content-Length", 0))
         except (TypeError, ValueError):
@@ -213,7 +213,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth():
             return self._json(401, {"error": "unauthorized"})
         parts = urlparse(self.path).path.strip("/").split("/")
-        # POST /queue/<id>/claim（#3）：原子认领，防两个 worker 重复回复。
+        # POST /queue/<id>/claim：原子认领，防两个 worker 重复回复。
         if len(parts) == 3 and parts[0] == "queue" and parts[2] == "claim":
             if not parts[1].isdigit():
                 return self._json(400, {"error": "invalid id"})
@@ -238,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
         # POST /queue/<id>/reply
         if len(parts) == 3 and parts[0] == "queue" and parts[2] == "reply":
-            # 顺序：校验 → 404 检查 → 状态检查 → 发送（L6/#3）。
+            # 顺序：校验 → 404 检查 → 状态检查 → 发送。
             if not parts[1].isdigit():
                 return self._json(400, {"error": "invalid id"})
             payload, err = self._read_json_body()
@@ -323,7 +323,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    # L1：QUEUE_API_KEY 为空时拒绝启动，防配置漂移（.env 丢了该行）后
+    # QUEUE_API_KEY 为空时拒绝启动，防配置漂移（.env 丢了该行）后
     # 接口变无鉴权；本机无鉴权调试须显式设 QUEUE_API_ALLOW_NO_AUTH=1。
     if not API_KEY and os.environ.get("QUEUE_API_ALLOW_NO_AUTH") != "1":
         print("[api] refusing to start: QUEUE_API_KEY is empty "
