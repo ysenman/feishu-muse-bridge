@@ -9,7 +9,7 @@
 [![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 
-[功能](#功能) · [工作方式和限制](#工作方式和限制) · [部署](#部署) · [工作原理](#工作原理) · [常见问题](#常见问题) · [参与贡献](#参与贡献) · [反馈问题](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
+[功能](#功能) · [Muse 能力与飞书功能的结合](#muse-能力与飞书功能的结合) · [工作方式和限制](#工作方式和限制) · [部署](#部署) · [工作原理](#工作原理) · [常见问题](#常见问题) · [参与贡献](#参与贡献) · [反馈问题](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
 
 </div>
 
@@ -22,7 +22,7 @@
 | 功能 | 说明 |
 |---|---|
 | 私聊和群聊 | 私聊直接回复；群里需要 @ 机器人。可以用 `ALLOWED_OPEN_IDS` 限制使用者 |
-| 断线恢复 | 心跳检测、自动重启网关、启动时回补私聊最近 60 分钟的消息，见[断线恢复](#断线恢复) |
+| 断线恢复 | 心跳检测、自动重启网关、启动时回补最近 24 小时的消息，见[断线恢复](#断线恢复) |
 | 消息队列 | 按 `message_id` 去重，丢弃 5 分钟前的消息（防止网关重启后重放），同一个群按顺序处理。回复前先认领，发送失败会标记并重试，见[队列可靠性](#队列可靠性) |
 | 转发消息 | 先读出转发的完整内容，1.5 秒内跟着发来的消息合并处理，只回复一次 |
 | 引用回复 | 回复某条消息时，会把被引用的内容一起交给 worker |
@@ -38,6 +38,39 @@
 | 聊天记录 | 读取单条消息或列出最近的消息 |
 | 权限自查 | `check_scopes.py` 按功能列出已开通和未开通的权限 |
 | 错误处理 | 统一错误格式（带 code 和 log_id），只对明确可以重试的错误码重试 |
+
+## Muse 能力与飞书功能的结合
+
+这个项目只负责搬运消息和调用飞书接口，真正“动脑”的是 Muse。两边的分工是：飞书提供入口和落点（聊天、文档、任务、多维表格、群），Muse 提供理解、阅读、生成和判断的能力。下面是已经能用的组合：
+
+| 你在飞书里做的事 | Muse 做什么 | 结果落在飞书的哪里 |
+|---|---|---|
+| 发一份 PDF | 下载后抽取文字层，读懂内容，按你的要求总结或回答问题 | 私聊里的文字回复，长内容自动发成卡片 |
+| 发一张图或截图 | 打开图片看内容，识别文字、描述画面 | 文字回复 |
+| 发一段视频 | 抽最多 8 帧，描述画面（听不到声音） | 文字回复 |
+| 说“提醒我明天下午 3 点开会” | 理解时间（按东八区），拆出标题、截止时间和提前提醒 | 飞书任务，带提醒，默认指派给你 |
+| 说“帮我建个文档，写……” | 按要求写出 Markdown 正文，不做表格时会提醒你表格建不了 | 飞书文档，自动分享给你，回复里带链接 |
+| 要求读最近的聊天记录 | 读取消息后自己归纳要点 | 文字回复；需要的话再写进文档 |
+| 转发一条或几条消息 | 先读出完整内容，1.5 秒内的后续消息合并成一次处理 | 只回复一次 |
+| 要一份文件、一张图或一段语音 | Muse 生成内容（图片、音频、文档等），调用 `send_image.py`、`send_file.py` 发出 | 私聊里的图片、文件或语音消息（WebP 要先转 PNG，单个文件不超过 30MB） |
+| 让它整理资料或记录信息 | 读写多维表格、知识库和云盘 | 对应的表格、知识库节点或云盘文件 |
+| 让它建群、发公告 | 建群、拉人、写公告（删群必须加 `--confirm`） | 飞书群 |
+| 权限报错（99991672） | 读错误信息，告诉你缺哪项权限、去哪里开通，同一问题 5 分钟内只提示一次 | 私聊里的文字提示 |
+
+### 结合方式
+
+- **按需唤醒**：hook 平时只跑一个很轻的脚本，不消耗 token。有新消息才唤醒 Muse，所以可以长期挂着。
+- **一个 prompt，多种工具**：`hooks/feishu-new-message.prompt.md` 把消息类型和对应脚本写成规则，Muse 自己判断该用哪个。想加一个新能力，通常是写一个脚本再在 prompt 里补一句。
+- **读和写分开**：读消息、下载文件走本地脚本；写回飞书统一经过 `queue_api.py`，先认领、先发后标，失败可重试。prompt 里要求 Muse 读取凭证时不得打印出来。
+- **自愈**：看门狗发现断线会先自己重启服务，修不好才唤醒 Muse 去排查，恢复后只通知你一次。
+- **Muse 自己的定时任务也能用**：这些脚本是独立的命令行工具。Muse 里已有的定时任务（比如每天早上的简报），可以直接调用 `send_card.py`、`send_image.py` 把结果推到飞书。
+
+### 边界
+
+- 回复是异步的，一般不超过 1 分钟，不适合需要秒回的场景。
+- 收到的语音消息听不懂内容，视频听不到声音，详见[工作方式和限制](#工作方式和限制)。
+- 机器人默认只处理 `ALLOWED_OPEN_IDS` 里的人，群里需要 @ 机器人。
+- Muse 的判断不一定对。涉及删除、对外发送的操作，建议先让它复述再确认。
 
 ## 工作方式和限制
 
@@ -111,11 +144,13 @@ bash start.sh
 curl -s http://127.0.0.1:8765/health   # 返回 {"ok": true}
 ```
 
-在飞书里给机器人发一句“你好”。网关日志里应该能看到 `im.message.receive_v1`，`messages.db` 里会多一条 `status=new` 的记录。也可以用 `muse_poll.py` 直接看队列：
+在飞书里给机器人发一句“你好”。网关日志里应该能看到 `im.message.receive_v1`，`messages.db` 里会多一条 `status=new` 的记录。也可以用 `muse_poll` 直接看队列：
 
 ```bash
-./.venv/bin/python muse_poll.py
-./.venv/bin/python check_scopes.py   # 顺便检查权限
+export PYTHONPATH="$(pwd)"
+./.venv/bin/python -m feishu_bridge.tools.muse_poll
+./.venv/bin/python -m feishu_bridge.core.check_scopes   # 顺便检查权限
+./.venv/bin/python -m feishu_bridge.core.doctor        # 只读自检：配置、服务、hook、权限
 ```
 
 这时机器人还不会回复，要等第 5 步配好 hook 才行。
@@ -138,7 +173,7 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 | hook | 脚本 | prompt | 间隔 |
 |---|---|---|---|
 | `feishu-new-message` | `hooks/feishu-new-message.sh` | `hooks/feishu-new-message.prompt.md` | 5 秒 |
-| `feishu-bridge-watchdog` | `hooks/feishu-bridge-watchdog.sh` | `hooks/feishu-bridge-watchdog.prompt.md` | 60 秒 |
+| `feishu-bridge-watchdog` | `hooks/feishu-bridge-watchdog.sh` | `hooks/feishu-bridge-watchdog.prompt.md` | 30 秒 |
 
 让你的 Muse 按下面的步骤注册：
 
@@ -165,7 +200,7 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
   → 飞书云端 → 用户
 ```
 
-还有一个看门狗 hook `feishu-bridge-watchdog`，每 60 秒检查一次服务和长连接心跳。服务挂了它会自己重启，重启不了才唤醒 agent 处理。见下面的[断线恢复](#断线恢复)。
+还有一个看门狗 hook `feishu-bridge-watchdog`，每 30 秒检查一次服务和长连接心跳。服务挂了它会自己重启，重启不了才唤醒 agent 处理。见下面的[断线恢复](#断线恢复)。
 
 ### 断线恢复
 
@@ -176,49 +211,59 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 - **断线记录**：看门狗用 hook state 记下每次断线的开始时间和原因。恢复后，如果断了超过 60 秒，会唤醒一次 worker，在飞书里告诉你断了多久、消息补回来没有。60 秒以内的断线不打扰你。一直修不好时，10 分钟内最多唤醒一次，而且修复期间不发通知，等恢复后只发一条。
 - **只留最新一条通知**：恢复通知由 `send_outage_notice.py` 发送。它会先发新通知，发成功后再撤回上一条。上一条的 message_id 记在 `last_outage_notice.json`（运行时状态，已在 `.gitignore` 里）；撤回失败的会留在待撤回清单里，下次运行时重试。这样一天断好几次，飞书里也只留最新一条，最坏情况是新旧两条暂时并存。飞书只能撤回 24 小时内发的消息，超过的旧通知会留着，不再重试。
 - **机器被替换**：机器被替换期间看门狗也停了，恢复后看不到断线过程。这时它会发现 unit 文件不见了，重装 unit 并启动服务，再按心跳文件里最后一次心跳估算断线时长。超过 60 秒照样发恢复通知，原因记为 `vm-replaced`。
-- **启动回补**：网关每次启动时，会通过 HTTP 接口拉取私聊最近 60 分钟的消息，把断线期间漏掉的放进队列。按 `message_id` 去重；队列里 2 小时内有相同文字的消息会跳过，避免你重发过之后又回答一遍。只补私聊，不补群聊，需要先设置 `FEISHU_DM_CHAT_ID`。
+- **启动回补**：网关每次启动时，会通过 HTTP 接口拉取最近 24 小时的消息，把断线期间漏掉的放进队列。按 `message_id` 去重；队列里 24 小时内有相同文字的消息会跳过，避免你重发过之后又回答一遍。私聊需要先设置 `FEISHU_DM_CHAT_ID`；群聊里只补 @ 了机器人的消息。每个会话最多补最近 5 条，更早的补不回来。
 
-这套机制有两个限制：超过 60 分钟的消息补不回来，需要重发；看门狗和网关跑在同一台机器上，机器本身宕机或被替换时，看门狗也会停，只能等机器恢复后再补，断线时长也只能按最后一次心跳估算。
+这套机制有两个限制：超过 24 小时的消息、以及每个会话 5 条以外的更早消息补不回来，需要重发；看门狗和网关跑在同一台机器上，机器本身宕机或被替换时，看门狗也会停，只能等机器恢复后再补，断线时长也只能按最后一次心跳估算。
 
 ### 队列可靠性
 
-- **认领**：worker 回复前先调用 `POST /queue/<id>/claim`，把消息标为 `processing`。重复认领同一条返回 409，避免两个 worker 各回一次。认领后 10 分钟没有回复，hook 会把它放回 `new`。
+- **认领**：worker 回复前先调用 `POST /queue/<id>/claim`，把消息标为 `processing`。重复认领同一条返回 409，避免两个 worker 各回一次。认领后 5 分钟没有回复，hook 会把它放回 `new`。
 - **先发后标**：`POST /queue/<id>/reply` 先把回复发到飞书，全部成功才标 `done`。发送失败时标 `send_failed`、把原因记进 `send_error` 列，并返回 502。hook 会重新唤醒 `send_failed` 的消息，让 worker 重试。
 - **断点续发**：长回复分块发送，已发出的块数记在 `sent_chunks`。重试时从没发出的块接着发，不会从头重发。
 - **卡住提示**：同一条消息连续唤醒 3 次还没处理完，hook 的 payload 里会带 `stuck: true`。worker 应先跳过它处理后面的消息，再把卡住的原因告诉用户。
 - **输入校验**：`reply_text` 不是字符串、为空或超过 20000 字符，`id` 不是纯数字，都返回 400。
 - **转发去重**：10 分钟内重复推送的同一条转发会被跳过。记录存在 `forwarded_flushed` 表里，网关重启后仍然有效。
 - **并发写入**：`messages.db` 使用 WAL 模式，设了 10 秒 busy_timeout，入队遇到锁冲突会重试 3 次。WAL 会多出 `messages.db-wal` 和 `messages.db-shm` 两个文件（已在 `.gitignore` 里）。备份时先执行 `PRAGMA wal_checkpoint(TRUNCATE)`，或把这两个文件一起拷走。
-- **自动清理**：网关每次启动时，会删除 30 天前已 `done` 的消息（`new`、`send_failed`、`processing` 不动），并清理 7 天前的视频抽帧目录（名字形如 `<文件名>_frames_*`，1 小时内改动过的不删）。抽帧目录也可以手动清理：`python prune_old_frames.py [--days 7] [--dry-run]`。清理消息是不可恢复的删除，需要留档的话请先备份 `messages.db`。
+- **自动清理**：网关每次启动时，会删除 30 天前已 `done` 的消息（`new`、`send_failed`、`processing` 不动），并清理 7 天前的视频抽帧目录（名字形如 `<文件名>_frames_*`，1 小时内改动过的不删）。抽帧目录也可以手动清理：`python -m feishu_bridge.tools.prune_old_frames [--days 7] [--dry-run]`。清理消息是不可恢复的删除，需要留档的话请先备份 `messages.db`。
 
 ### 目录
 
-| 文件 | 用途 |
+所有 Python 模块都在 `feishu_bridge/` 包里，按 `python -m feishu_bridge.<包>.<模块>` 运行，运行前设置 `PYTHONPATH` 为仓库根目录（`start.sh`、systemd 和 hook 已经设好）。
+
+| 模块 | 用途 |
 |---|---|
-| `gateway.py` | 飞书长连接，收消息入队，发文本、文件、卡片；启动时迁移数据库、清理旧数据 |
-| `queue_api.py` | 本机队列接口：`GET /queue/new`、`POST /queue/<id>/claim`、`POST /queue/<id>/reply`、`/health` |
-| `muse_poll.py` | 打印队列里的消息，调试用，不调用 Muse |
-| `feishu_api.py` | 公共模块：tenant token、统一错误格式、按错误码重试 |
-| `feishu_util.py` | 回复分段、Markdown 链接处理、目标 ID 解析 |
-| `mention.py` | @ 的格式处理（文本和卡片两种写法） |
-| `fetch_resource.py` | 下载消息里的图片、文件、视频、音频，边下边计数，超过 30MB 立即中止、不写盘 |
-| `extract_pdf.py` / `extract_video.py` | 抽取 PDF 的文字层、视频抽帧（PDF 内容识别由 Muse 完成）。视频抽帧的 ffprobe 限时 30 秒、ffmpeg 限时 300 秒，超时会报错退出 |
-| `prune_old_frames.py` | 清理视频抽帧产生的旧目录，网关启动时自动运行一次，也可手动运行 |
-| `send_file.py` / `send_image.py` | 发文件、视频、音频、图片（WebP 要先转 PNG） |
-| `send_card.py` | 发卡片消息，短回复发文本，长回复发卡片 |
-| `typing_indicator.py` | 在原消息上加或删 Typing 表情，表示正在处理 |
-| `create_task.py` / `task.py` | 建任务（可带一个提醒）；查询、修改、完成任务，管理子任务 |
-| `create_doc.py` | 新建文档并写入 Markdown，默认分享给你 |
-| `doc_comments.py` | 文档评论 |
-| `chat.py` | 建群、拉人、解散群、读写群公告 |
-| `forward.py` | 转发、合并转发、撤回 |
-| `recall_message.py` | 撤回机器人自己发的消息（24 小时内） |
-| `send_outage_notice.py` | 发断线恢复通知，发成功后再撤回上一条，飞书里只留最新一条 |
-| `read_history.py` | 读聊天记录 |
-| `wiki.py` / `drive.py` / `bitable.py` | 知识库、云盘、多维表格 |
-| `check_scopes.py` | 检查应用开了哪些权限 |
+| `core/gateway.py` | 飞书长连接，收消息入队，发文本、文件、卡片；启动时迁移数据库、清理旧数据、回补漏掉的消息 |
+| `core/queue_api.py` | 本机队列接口：`GET /queue/new`、`POST /queue/<id>/claim`、`/renew`、`/reply`、`/health` |
+| `core/feishu_api.py` | 公共模块：tenant token、统一错误格式、按错误码重试 |
+| `core/feishu_util.py` | 回复分段、Markdown 链接处理、目标 ID 解析 |
+| `core/path_guard.py` | 外发文件路径白名单：只允许 `outgoing/`、下载目录和系统临时目录，`.env`、数据库等一律拒绝 |
+| `core/maintenance.py` | 后台维护：日志轮转、清理残留的 Typing 表情 |
+| `core/doctor.py` | 只读自检，逐项输出 OK / WARN / FAIL，不改文件、不发消息、不打印密钥 |
+| `core/check_scopes.py` | 检查应用开了哪些权限 |
+| `send/send_file.py` / `send/send_image.py` | 发文件、视频、音频、图片（WebP 要先转 PNG） |
+| `send/send_card.py` | 发卡片消息，短回复发文本，长回复发卡片 |
+| `send/typing_indicator.py` | 在原消息上加或删 Typing 表情，表示正在处理 |
+| `send/recall_message.py` | 撤回机器人自己发的消息（24 小时内） |
+| `send/send_outage_notice.py` | 发断线恢复通知，发成功后再撤回上一条，飞书里只留最新一条 |
+| `tools/muse_poll.py` | 打印队列里的消息，调试用，不调用 Muse |
+| `tools/mention.py` | @ 的格式处理（文本和卡片两种写法） |
+| `tools/fetch_resource.py` | 下载消息里的图片、文件、视频、音频，边下边计数，超过 30MB 立即中止、不写盘 |
+| `tools/extract_pdf.py` / `tools/extract_video.py` | 抽取 PDF 的文字层、视频抽帧（PDF 内容识别由 Muse 完成）。视频抽帧的 ffprobe 限时 30 秒、ffmpeg 限时 300 秒，超时会报错退出 |
+| `tools/prune_old_frames.py` | 清理视频抽帧产生的旧目录，网关启动时自动运行一次，也可手动运行 |
+| `tools/create_task.py` / `tools/task.py` | 建任务（可带一个提醒）；查询、修改、完成任务，管理子任务 |
+| `tools/create_doc.py` | 新建文档并写入 Markdown，默认分享给你 |
+| `tools/doc_comments.py` | 文档评论 |
+| `tools/chat.py` | 建群、拉人、解散群、读写群公告 |
+| `tools/forward.py` | 转发、合并转发、撤回 |
+| `tools/read_history.py` / `tools/read_context.py` | 读聊天记录；读同一会话的近期消息作上下文，`/clear` 可截断 |
+| `tools/wiki.py` / `tools/drive.py` / `tools/bitable.py` | 知识库、云盘、多维表格 |
+| `tools/group_assistant.py` | 群聊助手：@ 机器人提任务、生成群纪要时用的取数和本地压缩 |
+| `tools/intent_classifier.py` | 给每条消息打意图标签（只记录，不改变路由） |
+| `tools/fast_path.py` | 快路径：查天气等固定命令不唤醒 Muse，由脚本直接回复；也负责执行卡片确认动作 |
+| `tools/get_weather.py` / `tools/get_market.py` | 菜单用的天气和大盘取数脚本 |
 | `hooks/` | 两个 hook 的脚本和 worker prompt |
 | `systemd/` | systemd 服务模板和安装脚本 |
+| `MENU.md` | 机器人菜单和预设文本的对应关系 |
 | `research/feishu-muse-skill-draft.md` | 给 worker 用的操作手册草稿，包括脚本用法和飞书接口的各种坑 |
 
 ## 安全
@@ -268,7 +313,7 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 
 ### 服务挂了
 
-先看 `systemctl status feishu-gateway feishu-queue-api`，再看 `wss_status.json` 里的 `connected` 和 `last_heartbeat_at`。看门狗 hook 每 60 秒会检查一次并尝试恢复，恢复不了才唤醒 agent。网关重启后会自动补回私聊最近 60 分钟漏掉的消息，更早的需要重发。
+先看 `systemctl status feishu-gateway feishu-queue-api`，再看 `wss_status.json` 里的 `connected` 和 `last_heartbeat_at`。看门狗 hook 每 30 秒会检查一次并尝试恢复，恢复不了才唤醒 agent。网关重启后会自动补回最近 24 小时漏掉的消息（私聊，以及群里 @ 机器人的），更早的需要重发。
 
 ## 免责声明
 

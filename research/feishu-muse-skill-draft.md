@@ -1,6 +1,6 @@
 # feishu-muse-skill（v2，2026-12-03）
 
-状态：v2 草稿。v1 基于本桥自有已验证脚本；v2 参考 [m1heng/clawdbot-feishu](https://github.com/m1heng/clawdbot-feishu)（MIT）补充了与 Muse 桥兼容的条目——权限表、文档块规则、Wiki/Drive/Bitable/任务扩展、正在输入指示、@ 格式、去重与过期规则、99991672 处理。**没有复制插件代码**；凡是依赖 OpenClaw 本地 agent loop 的东西（动态 agent 创建、流式卡片、多账号、配对流程）均未引入。
+状态：v2 草稿。v1 基于本桥自有已验证脚本；v2 并入了用户提供的 m1heng/clawdbot-feishu 仓库包（只读分析，见 `research/clawdbot-feishu-extraction-2026-12-03.md`）中与 Muse 桥兼容的条目——权限表、文档块规则、Wiki/Drive/Bitable/任务扩展、正在输入指示、@ 格式、去重与过期规则、99991672 处理。**没有复制插件代码**；凡是依赖 OpenClaw 本地 agent loop 的东西（动态 agent 创建、流式卡片、多账号、配对流程）均未引入。
 
 供 hook worker（`feishu-new-message` 唤醒的 worker）在飞书消息里直接照着用；也可作为正式 skill 的底稿。
 工作目录：`~/workspace/feishu-muse-bridge/`，Python 一律用 `.venv/bin/python`。
@@ -18,7 +18,7 @@
 | 发文件 / 视频 | “把这个 PDF / 视频发我” | `send_file.py <chat_id> <文件路径>`（PDF 等用 `msg_type "file"`，mp4/mov 用 `"media"`） | 已验证 |
 | 任务提醒 | “提醒我明天下午 3 点开会” | `create_task.py --summary … --due "YYYY-MM-DD HH:MM" --remind-minutes-before 30` | 已验证 |
 | 创建文档 | “帮我建个文档叫周报，写三点内容” | `create_doc.py --title … --content "…"`，回文档 URL | 已验证 |
-| 正在输入指示 | worker 被唤醒后自动做 | 给原消息加 `Typing` 表情，`im.messageReaction.create`；回完后删掉 | 已验证（`typing_indicator.py`，需 `im:message.reactions:write_only`） |
+| 正在输入指示 | worker 被唤醒后自动做 | 给原消息加 `Typing` 表情，`im.messageReaction.create`；回完后删掉 | 已验证（`typing_indicator.py`，表情权限实测已有，无需另开） |
 | 读消息历史 | “我们之前聊过什么” | `read_history.py`（`get` / `list`，page_size ≤50） | 已验证 |
 | 查/改/删任务、子任务、清单、评论、附件 | “把那个任务改到后天”、“列一下我的任务” | `task.py`（task v2 全套：get/list/update/complete/reopen/subtasks） | 已验证（list 的服务端搜索只认 user_access_token） |
 | 知识库 Wiki | “帮我在知识库新建一页” | `wiki.py`（spaces/nodes/get/create/move/rename） | 已建（机器人须先被加为空间成员才可见空间；search 只认 user_access_token） |
@@ -28,7 +28,7 @@
 | 长回复走卡片 | 长报告、含代码/表格的回复 | `send_card.py`（`auto` 模式：含代码围栏或表格才用卡片） | 已验证 |
 | 群公告 / 群管理 | 群聊场景 | `chat.py`（公告读写、建群/加人/解散） | 已建，待权限开通后实测（建群需 `im:chat:create`） |
 | 转发消息 | “把这条转发给我” | `forward.py`（forward / merge-forward / recall） | 已验证 |
-| @ 与回复处理 | 群聊 @ 转发、私聊 @ | `mention.py` + `feishu_util.py`（分块/链接规范化/目标解析） | 已验证 |
+| @ 与回复处理 | 群聊 @ 转发、私聊 @ | `mention.py` + `feishu_util.py`（分块/链接规范化/目标解析） | 已验证（单测 42 个） |
 
 ## 调用流程
 
@@ -57,7 +57,7 @@
 - 给原消息加表情：`client.im.messageReaction.create({message_id}, {reaction_type:{emoji_type:"Typing"}})`，返回 `{messageId, reactionId}`；回完后调 `im.messageReaction.delete({message_id, reaction_id})` 删掉。
 - 规则：无 `replyToMessageId` 不启动；消息创建时间超过 2 分钟视为重放、直接跳过；已有 `reactionId` 时跳过重复添加（飞书表情会持久保留，重复加会每次触发一次推送通知）。
 - 熔断：命中 `99991400`（限流）、`99991403`（月 quota）、`429` 时停止重试；其他错误静默失败（记日志、返回空），不影响主流程。
-- 需要权限：`im:message.reactions:write_only`。
+- 需要权限：`im:message.reactions:write_only`（2026-12-03 实测已有，无需另开）。
 
 ## 脚本索引
 
@@ -74,7 +74,7 @@
 | `create_task.py` | `create_task.py --summary "标题" [--description …] [--due "YYYY-MM-DD HH:MM"] [--remind-minutes-before 30]` | 已验证 |
 | `create_doc.py` | `create_doc.py --title "标题" [--content-file 文件 \| --content "多行文本"]` | 已验证（v2 待升级：见下） |
 | `start.sh` | 启动 `gateway.py` + `queue_api.py`（VM 重启/替换后需重跑） | 已验证 |
-| `check_scopes.py` | 调 `application/v6/scopes`，按功能分组列出已授权 / 待授权 / 未测 | 已验证 |
+| `check_scopes.py` | 调 `application/v6/scopes`，分已授权/待授权两组返回（93 项：90 已开通、0 未开通、3 未测） | 已验证 |
 | `read_history.py` | 读单条 / 列聊天记录 | 已验证 |
 | `task.py` | 任务查/改/删、子任务、清单、评论、附件 | 已验证 |
 | `wiki.py` / `drive.py` / `bitable.py` | 知识库 / 云盘 / 多维表格 | 已验证（wiki 待机器人进空间成员后全测） |
@@ -84,10 +84,11 @@
 | `chat.py` | 群公告与群管理 | 已建，待权限开通后实测 |
 | `feishu_api.py` | 共用模块：token、统一错误格式、白名单重试 | 已验证 |
 | `mention.py` / `feishu_util.py` | @ 规则 / 分块、链接规范化、目标解析 | 已验证 |
+| `test_feishu_bridge.py` / `test_gateway.py` | 单测（42 + 17 = 59 个，全部通过） | 已验证 |
 
 ## 权限清单
 
-### 基础权限（核心功能用到）
+### 已开通（本桥在用）
 
 | 权限 | 用途 |
 |---|---|
@@ -148,8 +149,8 @@
 ### 任务（task v2）
 
 - 建任务**唯一必填是 `summary`**；可选 `description`、`due`/`start`（`{timestamp: 13位毫秒时间戳字符串, is_all_day?}`）、`extra`、`members`（`{id, type?, role: assignee}`）、`repeat_rule`、`tasklists`、`mode`、`is_milestone`。
-- **提醒是我们按飞书 task v2 API 自己实现的**：`reminders=[{"relative_fire_minute": int}]`，一个任务最多 1 个提醒，且必须先设截止时间。
-- 默认执行人取 `.env` 的 `FEISHU_OWNER_OPEN_ID`（未设置则不设默认处理人）；建议设置，未指定负责人时把它设为 assignee，避免建出用户看不见的无负责人任务。
+- **提醒是我们按飞书 task v2 API 自己实现的**：`reminders=[{"relative_fire_minute": int}]`，一个任务最多 1 个提醒，且必须先设截止时间。注意：clawdbot 的任务代码里没有提醒字段，不要到它那里去找。
+- 默认执行人是用户本人（open_id 在 `create_task.py` 默认值里）；未指定负责人时默认把发起用户设为 assignee，避免建出用户看不见的无负责人任务。
 - 可见性规则是飞书服务端行为：用户只有被设为 assignee 才能看到任务；机器人只能给自己创建的任务建子任务。我们的脚本不做前置校验，直接透传、把服务端报错原样返回。
 - 清单：owner 保持为机器人、用户只加为成员，否则机器人可能丢权限；任务换清单须用专用的 add/remove 工具，不得用任务更新接口。
 - 附件上传二选一：本地 `file_path`（校验存在、为普通文件、≤30MB）或远程 `file_url`（下载到临时文件，上传后删除）。
@@ -216,13 +217,13 @@
 ## 注意事项（都是已踩过的坑）
 
 - **时间一律按 Asia/Shanghai 解析**，`--due` 转毫秒时间戳。
-- **任务最多 1 个提醒，且必须先设截止时间**；默认执行人取 `FEISHU_OWNER_OPEN_ID`。
+- **任务最多 1 个提醒，且必须先设截止时间**；默认执行人是用户本人（open_id 在 `create_task.py` 默认值里）。
 - **文档创建时只能给标题**，内容靠块接口追加；内容写法：`# ` 一级标题、`## ` 二级标题、`- ` 无序列表、其余为正文段落（v2 走 convert 接口后支持表格、代码块、引用、待办、图片，但表格新建仍受限，见上）。
 - **视频消息类型是 `"media"`，不是 `"video"`**；上传与下载用的 `file_key` 可能不同，下载必须用消息体里的那个。
 - **收到的文件不会自动下载**，网关只把 `file_key` 存进队列，下载与提取由 worker 手动调脚本。
 - **不要重复唤醒**：同一条消息 10 分钟内已唤醒过就不再处理；机器人自己发的消息网关会跳过，不进队列。
 - **权限**：开通权限后必须在飞书后台**创建版本并发布**才生效，否则接口报 `99991672`。
-- **访问控制**：`gateway.py` 的 `ALLOWED_OPEN_IDS` 应填你自己的 open_id（单用户 allowlist），不要长期留空。
+- **访问控制**：`gateway.py` 的 `ALLOWED_OPEN_IDS` 应填用户本人的 open_id（单用户 allowlist），不要长期留空。
 - **不要照抄的两个占位**：clawdbot 里 `feishu_wiki` 的 `search` 直接返回错误（未实现）；`feishu_drive` 的 `import_document` 的 `doc_type` 参数被忽略、恒为 docx。
 - **敏感操作默认关闭**：权限管理（`feishu_perm`）在原仓库默认关闭；我们的文档自动分享应做成按次显式授权，不要 blanket 开启。
 
@@ -231,6 +232,6 @@
 - 视频只能看抽帧，**听不懂视频里的说话声**（无语音转文字）；想理解语音需另接 ASR。
 - 扫描版图片型 PDF 抽不出文字，需 OCR。
 - 收到视频的下载通路尚未用真实他人视频验证过（之前飞书对刚发的 media 消息返回过内部错误）。
-- 回复延迟主要来自 worker 启动（几十秒），轮询间隔只占几秒；轮询固定 **5 秒**（hook 允许的最小值）。
-- 用 `start.sh` 手动启动时，机器重启后进程会停，需要重跑；长期运行用 systemd 托管（见 README）。
+- 回复延迟主要来自 worker 启动（几十秒），轮询间隔只占几秒；轮询目前固定 **5 秒**（用户 2026-12-03 选定）。
+- 网关与队列 API 跑在 Muse VM 上，VM 重启/替换后进程会停，需重跑 `start.sh`（2026-12-03 中途就发生过一次疑似 VM 重启，双进程掉线后已分别重起）；`ALLOWED_OPEN_IDS` 已填用户 open_id（仅他一人可用）。
 - 本 skill 不覆盖：动态 agent 创建、流式卡片、多账号、webhook、配对审批流程（均依赖 OpenClaw 本地 loop，不适用于 Muse）。

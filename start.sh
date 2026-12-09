@@ -6,10 +6,10 @@ set -e
 cd "$(dirname "$0")"
 mkdir -p logs downloads
 # 队列 API（本机 127.0.0.1:8765，供 Muse 的 hook worker 调用）
-nohup ./.venv/bin/python -u queue_api.py > logs/queue_api.log 2>&1 &
+PYTHONPATH="$(pwd)" nohup ./.venv/bin/python -u -m feishu_bridge.core.queue_api > logs/queue_api.log 2>&1 &
 echo "queue_api pid $!"
 # 飞书长连接网关（wss；若本机出站需走 HTTPS 代理，gateway.py 里已打补丁，见 README 排错）
-nohup ./.venv/bin/python -u gateway.py > logs/gateway.log 2>&1 &
+PYTHONPATH="$(pwd)" nohup ./.venv/bin/python -u -m feishu_bridge.core.gateway > logs/gateway.log 2>&1 &
 echo "gateway pid $!"
 sleep 3
 curl -s http://127.0.0.1:8765/health || echo "queue_api health check failed"
