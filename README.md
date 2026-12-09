@@ -271,7 +271,7 @@ Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满
 - `.env` 已经在 `.gitignore` 里，不要提交。App Secret、token 和 `QUEUE_API_KEY` 只放在 `.env` 或服务器的环境变量里。
 - `ALLOWED_OPEN_IDS` 先只填你自己。
 - `messages.db` 和 `downloads/` 里是飞书消息原文和文件，只放在自己的机器上，定期清理。
-- 删群、删文件、删记录都必须加 `--confirm` 才会执行。`chat.py` 不会删除 `FEISHU_DM_CHAT_ID` 对应的私聊；没设置这个变量时这层保护不生效，脚本会先打印警告。
+- 删群、删文件、删记录都必须加 `--confirm` 才会执行。`chat.py` 不会删除 `FEISHU_DM_CHAT_ID` 对应的私聊；没设置这个变量时，脚本分不清哪个是私聊，所以默认拒绝删群。确认要删的不是私聊时，可以再加 `--allow-unprotected` 放行。
 
 ## 参与贡献
 
