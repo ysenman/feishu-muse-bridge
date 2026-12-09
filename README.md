@@ -2,116 +2,120 @@
 
 # feishu-muse-bridge
 
-把飞书机器人接到 Muse 上，在飞书里私聊或 @ 机器人，由 Muse 回复
+**English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
+
+Connect a Feishu bot to Muse: chat with the bot or @mention it in Feishu, and Muse replies.
 
 [![CI](https://github.com/ysenman/feishu-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/ysenman/feishu-muse-bridge/actions/workflows/ci.yml)
-[![版本](https://img.shields.io/github/v/release/ysenman/feishu-muse-bridge?label=%E7%89%88%E6%9C%AC)](https://github.com/ysenman/feishu-muse-bridge/releases)
-[![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-blue)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/ysenman/feishu-muse-bridge)](https://github.com/ysenman/feishu-muse-bridge/releases)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 
-[功能](#功能) · [Muse 能力与飞书功能的结合](#muse-能力与飞书功能的结合) · [工作方式和限制](#工作方式和限制) · [部署](#部署) · [工作原理](#工作原理) · [常见问题](#常见问题) · [参与贡献](#参与贡献) · [反馈问题](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
+[Features](#features) · [How Muse and Feishu work together](#how-muse-and-feishu-work-together) · [How it works and limitations](#how-it-works-and-limitations) · [Deployment](#deployment) · [Internals](#internals) · [FAQ](#faq) · [Contributing](#contributing) · [Report an issue](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
 
 </div>
 
 ---
 
-除了聊天，它还能收发文件、识别 PDF 内容、发送语音消息、读写云文档和多维表格、建任务和提醒、管理群公告、转发消息。
+Besides chatting, it can send and receive files, read PDFs, send voice messages, read and write cloud docs and Bitable tables, create tasks and reminders, manage group announcements, and forward messages.
 
-## 功能
+> Feishu is the China edition of Lark. This project currently supports the Feishu China edition only.
 
-| 功能 | 说明 |
+## Features
+
+| Feature | Description |
 |---|---|
-| 私聊和群聊 | 私聊直接回复；群里需要 @ 机器人。可以用 `ALLOWED_OPEN_IDS` 限制使用者 |
-| 断线恢复 | 心跳检测、自动重启网关、启动时回补最近 24 小时的消息，见[断线恢复](#断线恢复) |
-| 消息队列 | 按 `message_id` 去重，丢弃 5 分钟前的消息（防止网关重启后重放），同一个群按顺序处理。回复前先认领，发送失败会标记并重试，见[队列可靠性](#队列可靠性) |
-| 转发消息 | 先读出转发的完整内容，1.5 秒内跟着发来的消息合并处理，只回复一次 |
-| 引用回复 | 回复某条消息时，会把被引用的内容一起交给 worker |
-| 正在处理提示 | worker 开始处理时给原消息加一个 Typing 表情，回复后删掉 |
-| 长回复 | 超过 4000 字自动分段，@ 只放在第一段；短回复发文本，长回复发卡片 |
-| 图片、文件、音视频 | 可以收也可以发，单个文件上限 30MB，发送失败时改发文字提示 |
-| PDF | 收到的 PDF 下载后交给 Muse 识别内容。实测 8MB 左右的 PDF 能正常识别 |
-| 语音消息 | Muse 可以发送语音消息，飞书里能正常收到和播放 |
-| 文档 | 用飞书官方接口把 Markdown 转成文档，建好后自动分享给你；支持文档评论 |
-| 任务 | 新建（可带一个提醒，需要先设截止时间）、查询、修改、完成、子任务 |
-| 群聊 | 建群、拉人、解散群、读写群公告 |
-| 知识库、云盘、多维表格 | 知识库需要把机器人加为空间成员；知识库搜索只能用 user_access_token |
-| 聊天记录 | 读取单条消息或列出最近的消息 |
-| 权限自查 | `check_scopes.py` 按功能列出已开通和未开通的权限 |
-| 错误处理 | 统一错误格式（带 code 和 log_id），只对明确可以重试的错误码重试 |
+| Direct and group chat | Replies directly in direct chats; in groups, @mention the bot. Use `ALLOWED_OPEN_IDS` to limit who can use it |
+| Outage recovery | Heartbeat check, automatic gateway restart, and a 24-hour backfill of missed messages at startup. See [Outage recovery](#outage-recovery) |
+| Message queue | De-duplicates by `message_id`, drops messages older than 5 minutes (so a gateway restart does not replay them), and handles each group in order. A reply is claimed first; failed sends are marked and retried. See [Queue reliability](#queue-reliability) |
+| Forwarded messages | Reads the full forwarded content, merges messages that follow within 1.5 seconds, and replies once |
+| Quoted replies | When you reply to a message, the quoted content is passed to the worker too |
+| Processing indicator | Adds a Typing reaction to the original message when the worker starts, and removes it after the reply |
+| Long replies | Replies over 4000 characters are split automatically, with the @mention only in the first part. Short replies go out as text, long ones as a card |
+| Images, files, audio and video | Can receive and send them. Up to 30 MB per file; if sending fails, a text notice is sent instead |
+| PDF | A received PDF is downloaded and handed to Muse to read. PDFs of about 8 MB have been tested and work |
+| Voice messages | Muse can send voice messages, and Feishu receives and plays them normally |
+| Docs | Converts Markdown into a doc through Feishu's official API and shares it with you automatically. Doc comments are supported |
+| Tasks | Create (with one reminder, which needs a due time first), query, update, complete, and subtasks |
+| Group chat management | Create groups, add members, dissolve groups, read and write announcements |
+| Wiki, Drive, Bitable | The bot must be added as a member of the wiki space. Wiki search only works with a user_access_token |
+| Chat history | Read a single message or list recent messages |
+| Scope check | `check_scopes.py` lists granted and missing permissions by feature |
+| Error handling | A unified error format (with code and log_id). Only error codes that are clearly retryable are retried |
 
-## Muse 能力与飞书功能的结合
+## How Muse and Feishu work together
 
-这个项目只负责搬运消息和调用飞书接口，真正“动脑”的是 Muse。两边的分工是：飞书提供入口和落点（聊天、文档、任务、多维表格、群），Muse 提供理解、阅读、生成和判断的能力。下面是已经能用的组合：
+This project only moves messages and calls Feishu APIs. The thinking is done by Muse. Feishu provides the entry point and the place results land (chat, docs, tasks, Bitable, groups), while Muse provides understanding, reading, writing, and judgment. These combinations already work:
 
-| 你在飞书里做的事 | Muse 做什么 | 结果落在飞书的哪里 |
+| What you do in Feishu | What Muse does | Where the result lands in Feishu |
 |---|---|---|
-| 发一份 PDF | 下载后抽取文字层，读懂内容，按你的要求总结或回答问题 | 私聊里的文字回复，长内容自动发成卡片 |
-| 发一张图或截图 | 打开图片看内容，识别文字、描述画面 | 文字回复 |
-| 发一段视频 | 抽最多 8 帧，描述画面（听不到声音） | 文字回复 |
-| 说“提醒我明天下午 3 点开会” | 理解时间（按东八区），拆出标题、截止时间和提前提醒 | 飞书任务，带提醒，默认指派给你 |
-| 说“帮我建个文档，写……” | 按要求写出 Markdown 正文，不做表格时会提醒你表格建不了 | 飞书文档，自动分享给你，回复里带链接 |
-| 要求读最近的聊天记录 | 读取消息后自己归纳要点 | 文字回复；需要的话再写进文档 |
-| 转发一条或几条消息 | 先读出完整内容，1.5 秒内的后续消息合并成一次处理 | 只回复一次 |
-| 要一份文件、一张图或一段语音 | Muse 生成内容（图片、音频、文档等），调用 `send_image.py`、`send_file.py` 发出 | 私聊里的图片、文件或语音消息（WebP 要先转 PNG，单个文件不超过 30MB） |
-| 让它整理资料或记录信息 | 读写多维表格、知识库和云盘 | 对应的表格、知识库节点或云盘文件 |
-| 让它建群、发公告 | 建群、拉人、写公告（删群必须加 `--confirm`） | 飞书群 |
-| 权限报错（99991672） | 读错误信息，告诉你缺哪项权限、去哪里开通，同一问题 5 分钟内只提示一次 | 私聊里的文字提示 |
+| Send a PDF | Downloads it, extracts the text layer, reads it, and summarizes it or answers your questions | A text reply in the chat; long content is sent as a card |
+| Send an image or screenshot | Opens the image, reads the text, and describes the picture | A text reply |
+| Send a video | Extracts up to 8 frames and describes them (no audio) | A text reply |
+| Say "remind me to have a meeting tomorrow at 3 pm" | Understands the time (UTC+8), and splits out the title, due time, and an advance reminder | A Feishu task with a reminder, assigned to you by default |
+| Say "create a doc and write ..." | Writes the Markdown body as asked, and warns you if the content has a table, because tables cannot be created | A Feishu doc, shared with you automatically, with the link in the reply |
+| Ask it to read recent chat history | Reads the messages and summarizes the key points itself | A text reply; written into a doc if you ask |
+| Forward one or several messages | Reads the full content first and merges follow-up messages within 1.5 seconds into one run | A single reply |
+| Ask for a file, an image, or a voice message | Muse generates the content (image, audio, doc, etc.) and sends it with `send_image.py` or `send_file.py` | An image, file, or voice message in the chat (WebP must be converted to PNG first; each file up to 30 MB) |
+| Ask it to organize material or record information | Reads and writes Bitable, wiki, and Drive | The matching table, wiki node, or Drive file |
+| Ask it to create a group or post an announcement | Creates the group, adds people, writes the announcement (deleting a group needs `--confirm`) | A Feishu group |
+| A permission error (99991672) | Reads the error, tells you which permission is missing and where to enable it, and reports the same problem at most once per 5 minutes | A text message in the chat |
 
-### 结合方式
+### How they connect
 
-- **按需唤醒**：hook 平时只跑一个很轻的脚本，不消耗 token。有新消息才唤醒 Muse，所以可以长期挂着。
-- **一个 prompt，多种工具**：`hooks/feishu-new-message.prompt.md` 把消息类型和对应脚本写成规则，Muse 自己判断该用哪个。想加一个新能力，通常是写一个脚本再在 prompt 里补一句。
-- **读和写分开**：读消息、下载文件走本地脚本；写回飞书统一经过 `queue_api.py`，先认领、先发后标，失败可重试。prompt 里要求 Muse 读取凭证时不得打印出来。
-- **自愈**：看门狗发现断线会先自己重启服务，修不好才唤醒 Muse 去排查，恢复后只通知你一次。
-- **Muse 自己的定时任务也能用**：这些脚本是独立的命令行工具。Muse 里已有的定时任务（比如每天早上的简报），可以直接调用 `send_card.py`、`send_image.py` 把结果推到飞书。
+- **Wake on demand**: the hook normally runs only a very light script and uses no tokens. Muse is woken only when a new message arrives, so it can stay on for a long time.
+- **One prompt, many tools**: `hooks/feishu-new-message.prompt.md` writes the message types and matching scripts as rules, and Muse decides which to use. To add a new capability, you usually write one script and add one line to the prompt.
+- **Reads and writes are separate**: reading messages and downloading files use local scripts. Writing back to Feishu always goes through `queue_api.py`: claim first, send before marking done, retry on failure. The prompt tells Muse not to print credentials when it reads them.
+- **Self-healing**: when the watchdog sees an outage, it first restarts the services itself, and wakes Muse to investigate only if that fails. After recovery it notifies you once.
+- **Works with Muse's own scheduled tasks**: the scripts are standalone command-line tools. An existing Muse scheduled task (for example a morning briefing) can call `send_card.py` or `send_image.py` to push its result to Feishu.
 
-### 边界
+### Boundaries
 
-- 回复是异步的，一般不超过 1 分钟，不适合需要秒回的场景。
-- 收到的语音消息听不懂内容，视频听不到声音，详见[工作方式和限制](#工作方式和限制)。
-- 机器人默认只处理 `ALLOWED_OPEN_IDS` 里的人，群里需要 @ 机器人。
-- Muse 的判断不一定对。涉及删除、对外发送的操作，建议先让它复述再确认。
+- Replies are asynchronous, usually within 1 minute. It is not suited to cases that need an instant reply.
+- Received voice messages cannot be understood, and videos have no audio. See [How it works and limitations](#how-it-works-and-limitations).
+- By default the bot only serves people in `ALLOWED_OPEN_IDS`, and in groups you must @mention it.
+- Muse can be wrong. For actions that delete things or send things out, ask it to restate the action and confirm first.
 
-## 工作方式和限制
+## How it works and limitations
 
-Muse 没有给外部程序推送消息的聊天接口，也没有飞书连接器，所以这个项目走的是异步队列：
+Muse has no chat interface that lets an external program push messages to it, and no Feishu connector, so this project uses an asynchronous queue:
 
-1. `gateway.py` 通过飞书长连接收到消息，存进本地 SQLite。
-2. Muse 的 hook 每 5 秒查一次队列，有新消息就唤醒一个 worker。
-3. worker 写好回复，调用本机的 `queue_api.py`，由网关发回飞书。
+1. `gateway.py` receives messages over the Feishu long connection and stores them in a local SQLite database.
+2. Muse's hook checks the queue every 5 seconds and wakes a worker when there is a new message.
+3. The worker writes a reply and calls the local `queue_api.py`, and the gateway sends it back to Feishu.
 
-从发消息到收到回复一般不超过 1 分钟，大部分时间花在 worker 启动上。如果你需要秒回，这个方案不合适。
+From sending a message to getting a reply usually takes under 1 minute, mostly spent starting the worker. If you need instant replies, this design does not fit.
 
-另外几个限制：
+Other limitations:
 
-- 不支持 Muse 打电话，也不支持实时语音通话。飞书没有给机器人开放通话和推流接口。
-- Muse 可以发送语音消息，飞书里能正常收到和播放。收到的语音消息目前没有转文字，Muse 听不懂内容。需要的话可以自己接一个 STT，比如 faster-whisper。
-- 视频只能看抽出来的画面（最多 8 帧），听不到声音。
-- 目前只支持飞书国内版。`.env` 里的 `FEISHU_DOMAIN` 是预留项，代码还没有读取它。
+- Muse cannot make phone calls or hold real-time voice calls. Feishu does not give bots call or streaming APIs.
+- Muse can send voice messages, and Feishu receives and plays them normally. Received voice messages are not transcribed, so Muse cannot understand them. If you need that, add your own speech-to-text, such as faster-whisper.
+- For video, Muse only sees extracted frames (up to 8) and hears nothing.
+- Only the Feishu China edition is supported. `FEISHU_DOMAIN` in `.env` is reserved and is not read by the code yet.
 
-## 环境要求
+## Requirements
 
-- Python 3.10 或更高（开发时用的是 3.12）
-- `ffmpeg` 和 `ffprobe`，用于视频抽帧和读取音视频时长。用系统包管理器装，比如 `sudo apt install ffmpeg`
-- 一个能创建并发布企业自建应用的飞书账号。长连接只支持企业自建应用，商店应用不行
-- 一台长期开机的机器，自己的电脑、VPS 或 Muse 的 VM 都可以。Muse 的 worker 要和网关在同一台机器上，因为 `queue_api.py` 只监听本机
+- Python 3.10 or later (developed on 3.12)
+- `ffmpeg` and `ffprobe`, used to extract video frames and read audio and video duration. Install them with your system package manager, for example `sudo apt install ffmpeg`
+- A Feishu account that can create and publish a self-built enterprise app. The long connection only works for self-built apps, not store apps
+- A machine that stays on: your own computer, a VPS, or Muse's VM. The Muse worker must run on the same machine as the gateway, because `queue_api.py` only listens on localhost
 
-## 部署
+## Deployment
 
-### 1. 配置飞书应用
+### 1. Configure the Feishu app
 
-1. 在 [飞书开放平台](https://open.feishu.cn) 创建企业自建应用，添加“机器人”能力。
-2. 在“权限管理”里开通需要的权限。完整清单按功能分组写在 `check_scopes.py` 里：
-   - 收发消息（必需）：`im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:send_as_bot`、`im:resource`、`im:message:readonly`、`im:message:recall`、`im:message.reactions:read`、`im:message.reactions:write_only`、`contact:user.base:readonly`
-   - 文档：`docx:document`、`docx:document:create`、`docx:document:readonly`、`docx:document.block:convert`、`drive:drive`、`drive:drive:readonly`、`drive:permission`、`docs:document.comment:read/create/update`
-   - 任务：`task:task:read`、`task:task:write`（或 `task:task:writeonly`）
-   - 群聊：`im:chat:create`、`im:chat`、`im:chat:readonly`、`im:chat:read`、`im:chat:update`、`im:chat.members:read`、`im:chat.announcement:read`、`im:chat.announcement:write_only`
-   - 知识库和多维表格：`wiki:wiki` 相关权限、`bitable:app`（新名称是 `base:*`）。知识库还要把机器人加为空间成员才能访问。
-3. 在“事件与回调”里选择“使用长连接接收事件”，添加 `im.message.receive_v1`。`im.message.message_read_v1` 可选。
-4. 在“版本管理与发布”里创建版本并发布。每次改了权限或事件都要重新发版，管理员审核通过后才会生效。只开权限不发版，接口会一直报 99991672。
-5. 在“凭证与基础信息”里复制 App ID 和 App Secret，下一步要用。
+1. Create a self-built enterprise app on the [Feishu Open Platform](https://open.feishu.cn) and add the "Bot" capability.
+2. Under "Permissions & Scopes", enable what you need. The full list is grouped by feature in `check_scopes.py`:
+   - Messaging (required): `im:message`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:message:send_as_bot`, `im:resource`, `im:message:readonly`, `im:message:recall`, `im:message.reactions:read`, `im:message.reactions:write_only`, `contact:user.base:readonly`
+   - Docs: `docx:document`, `docx:document:create`, `docx:document:readonly`, `docx:document.block:convert`, `drive:drive`, `drive:drive:readonly`, `drive:permission`, `docs:document.comment:read/create/update`
+   - Tasks: `task:task:read`, `task:task:write` (or `task:task:writeonly`)
+   - Groups: `im:chat:create`, `im:chat`, `im:chat:readonly`, `im:chat:read`, `im:chat:update`, `im:chat.members:read`, `im:chat.announcement:read`, `im:chat.announcement:write_only`
+   - Wiki and Bitable: the `wiki:wiki` scopes and `bitable:app` (now named `base:*`). For the wiki, the bot must also be added as a space member.
+3. Under "Events & Callbacks", choose "Receive events through long connection" and add `im.message.receive_v1`. `im.message.message_read_v1` is optional.
+4. Under "Version Management & Release", create a version and publish it. Publish again every time you change scopes or events, and they take effect after an admin approves. If you only enable a scope without publishing, the API keeps returning 99991672.
+5. Under "Credentials & Basic Info", copy the App ID and App Secret. You need them in the next step.
 
-### 2. 安装
+### 2. Install
 
 ```bash
 git clone https://github.com/ysenman/feishu-muse-bridge.git
@@ -121,221 +125,221 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-然后编辑 `.env`：
+Then edit `.env`:
 
-| 变量 | 说明 |
+| Variable | Description |
 |---|---|
-| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | 飞书应用凭证 |
-| `ALLOWED_OPEN_IDS` | 允许使用机器人的 open_id，多个用逗号分隔。留空表示谁都能用，不建议这样上线 |
-| `FEISHU_OWNER_OPEN_ID` | 你自己的 open_id。新建的文档默认分享给它，任务和子任务默认指派给它 |
-| `FEISHU_DM_CHAT_ID` | 你和机器人私聊的 chat_id。网关启动时靠它回补漏掉的消息，`forward.py` 和 `read_history.py` 默认用它，`chat.py` 也靠它防止误删私聊。不填就不做回补 |
-| `QUEUE_API_KEY` | 队列接口的密钥，换成一串足够长的随机字符。留空时 `queue_api.py` 会拒绝启动；只在本机调试时才设 `QUEUE_API_ALLOW_NO_AUTH=1` 放行 |
-| `QUEUE_DB` / `QUEUE_API_HOST` / `QUEUE_API_PORT` | 默认 `messages.db`、`127.0.0.1`、`8765`，一般不用改 |
-| `DOWNLOAD_DIR` | 下载文件存放的目录，默认 `./downloads` |
-| `FEISHU_BOT_OPEN_ID`（可选） | 机器人自己的 open_id，解析 @ 时用来排除机器人。不填也能用 |
-| `FEISHU_USER_ACCESS_TOKEN`（可选） | 只有知识库搜索和任务搜索需要，要走 OAuth 获取 |
+| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | Feishu app credentials |
+| `ALLOWED_OPEN_IDS` | open_ids allowed to use the bot, separated by commas. Empty means anyone can use it, which is not recommended in production |
+| `FEISHU_OWNER_OPEN_ID` | Your own open_id. New docs are shared with it, and tasks and subtasks are assigned to it by default |
+| `FEISHU_DM_CHAT_ID` | The chat_id of your direct chat with the bot. The gateway uses it to backfill missed messages at startup, `forward.py` and `read_history.py` use it by default, and `chat.py` uses it to avoid deleting the direct chat by mistake. If it is empty, no backfill is done |
+| `QUEUE_API_KEY` | Secret for the queue API. Use a long random string. If empty, `queue_api.py` refuses to start; set `QUEUE_API_ALLOW_NO_AUTH=1` only for local debugging |
+| `QUEUE_DB` / `QUEUE_API_HOST` / `QUEUE_API_PORT` | Default to `messages.db`, `127.0.0.1`, and `8765`. Usually no change is needed |
+| `DOWNLOAD_DIR` | Where downloaded files are stored. Defaults to `./downloads` |
+| `FEISHU_BOT_OPEN_ID` (optional) | The bot's own open_id, used to exclude the bot when parsing @mentions. It works without it |
+| `FEISHU_USER_ACCESS_TOKEN` (optional) | Only needed for wiki search and task search, and must be obtained through OAuth |
 
-open_id 和 chat_id 最简单的拿法：先启动网关，在飞书里给机器人发一条消息，然后去 `messages.db` 的 `open_id` 和 `chat_id` 字段里找。也可以用飞书通讯录接口查 open_id。
+The easiest way to get an open_id or chat_id: start the gateway, send the bot a message in Feishu, then look in the `open_id` and `chat_id` columns of `messages.db`. You can also look up an open_id with the Feishu contacts API.
 
-### 3. 启动和验证
+### 3. Start and verify
 
 ```bash
 bash start.sh
-curl -s http://127.0.0.1:8765/health   # 返回 {"ok": true}
+curl -s http://127.0.0.1:8765/health   # returns {"ok": true}
 ```
 
-在飞书里给机器人发一句“你好”。网关日志里应该能看到 `im.message.receive_v1`，`messages.db` 里会多一条 `status=new` 的记录。也可以用 `muse_poll` 直接看队列：
+Send the bot a "hello" in Feishu. The gateway log should show `im.message.receive_v1`, and `messages.db` should get a new row with `status=new`. You can also look at the queue directly with `muse_poll`:
 
 ```bash
 export PYTHONPATH="$(pwd)"
 ./.venv/bin/python -m feishu_bridge.tools.muse_poll
-./.venv/bin/python -m feishu_bridge.core.check_scopes   # 顺便检查权限
-./.venv/bin/python -m feishu_bridge.core.doctor        # 只读自检：配置、服务、hook、权限
+./.venv/bin/python -m feishu_bridge.core.check_scopes   # also checks permissions
+./.venv/bin/python -m feishu_bridge.core.doctor        # read-only self-check: config, services, hooks, permissions
 ```
 
-这时机器人还不会回复，要等第 5 步配好 hook 才行。
+At this point the bot will not reply yet. That needs the hooks from step 5.
 
-### 4. 用 systemd 托管（推荐）
+### 4. Run under systemd (recommended)
 
-`start.sh` 启动的进程在机器重启后就没了。长期运行建议交给 systemd：
+Processes started by `start.sh` are gone after a reboot. For long-term use, hand them to systemd:
 
 ```bash
-bash systemd/install.sh   # 需要 root 或 sudo
+bash systemd/install.sh   # needs root or sudo
 systemctl status feishu-gateway feishu-queue-api
 ```
 
-安装脚本会把模板里的 `@BRIDGE_DIR@` 换成仓库的实际路径，所以仓库放在哪里都行。服务配置了 `Restart=always`，进程崩溃或机器重启后会自动拉起。换了机器的话，重新 clone 仓库再跑一次安装脚本就行。
+The install script replaces `@BRIDGE_DIR@` in the templates with the real path of the repository, so the repository can live anywhere. The services use `Restart=always`, so they come back after a crash or reboot. If you move to a new machine, clone the repository again and run the install script once more.
 
-### 5. 注册 hook
+### 5. Register the hooks
 
-Muse 的 hook 是一个定时运行的轻量脚本，平时不消耗 token，满足条件时才唤醒 worker。这个项目用到两个：
+A Muse hook is a lightweight script that runs on a schedule. It uses no tokens normally and wakes a worker only when a condition is met. This project uses two:
 
-| hook | 脚本 | prompt | 间隔 |
+| Hook | Script | Prompt | Interval |
 |---|---|---|---|
-| `feishu-new-message` | `hooks/feishu-new-message.sh` | `hooks/feishu-new-message.prompt.md` | 5 秒 |
-| `feishu-bridge-watchdog` | `hooks/feishu-bridge-watchdog.sh` | `hooks/feishu-bridge-watchdog.prompt.md` | 30 秒 |
+| `feishu-new-message` | `hooks/feishu-new-message.sh` | `hooks/feishu-new-message.prompt.md` | 5 seconds |
+| `feishu-bridge-watchdog` | `hooks/feishu-bridge-watchdog.sh` | `hooks/feishu-bridge-watchdog.prompt.md` | 30 seconds |
 
-让你的 Muse 按下面的步骤注册：
+Have your Muse register them like this:
 
-1. 把两个 `.sh` 脚本放到 Muse 的 hook 脚本目录，默认是 `~/hooks/scripts/`。脚本默认仓库在 `~/workspace/feishu-muse-bridge`，放在别处的话设置环境变量 `FEISHU_BRIDGE_DIR`。
-2. 用 hook 注册接口新建两个 hook，id、脚本路径和间隔按上表填写，worker prompt 用对应 `.prompt.md` 文件的完整内容。
-3. 新建的 hook 默认是关闭的。先 dry run 一次，看到返回 silent（理由是 "feishu bridge healthy" 或 "no new feishu message"）就说明脚本没问题，然后再启用。
+1. Put the two `.sh` scripts in Muse's hook script directory, which is `~/hooks/scripts/` by default. The scripts assume the repository is at `~/workspace/feishu-muse-bridge`. If it is somewhere else, set the `FEISHU_BRIDGE_DIR` environment variable.
+2. Create two hooks with the hook registration API. Use the ids, script paths, and intervals from the table above, and use the full content of the matching `.prompt.md` file as the worker prompt.
+3. New hooks are disabled by default. Do one dry run first. If it returns silent (with the reason "feishu bridge healthy" or "no new feishu message"), the script is fine, and you can enable it.
 
-`feishu-new-message` 的 prompt 已经覆盖了各类消息的处理方法，包括文件、任务、文档、评论、转发、群聊、卡片、知识库和多维表格，以及权限不足时怎么提示用户。
+The `feishu-new-message` prompt already covers how to handle each kind of message, including files, tasks, docs, comments, forwards, groups, cards, wiki and Bitable, and what to tell the user when a permission is missing.
 
-如果你的环境没有 hook，也可以用定时任务代替：每 3 到 5 分钟调一次 `GET /queue/new`，写好回复后调 `POST /queue/<id>/reply`，请求头带上 `X-Api-Key: <QUEUE_API_KEY>`。效果一样，只是回复更慢。
+If your environment has no hooks, you can use a scheduled job instead: every 3 to 5 minutes call `GET /queue/new`, and after writing a reply call `POST /queue/<id>/reply` with the header `X-Api-Key: <QUEUE_API_KEY>`. The result is the same, but replies are slower.
 
-## 工作原理
+## Internals
 
-### 架构
+### Architecture
 
 ```
-飞书客户端
-  → 飞书云端
-  → gateway.py（lark-oapi 长连接，订阅 im.message.receive_v1）
-  → messages.db（SQLite 队列：去重、丢弃 5 分钟前的旧消息、同一个群按顺序处理）
-  → hook feishu-new-message（每 5 秒查队列，有新消息才唤醒 worker）
-  → Muse worker：读消息、写回复、POST /queue/<id>/reply
-  → queue_api.py（127.0.0.1:8765）→ gateway.py 发消息
-  → 飞书云端 → 用户
+Feishu client
+  → Feishu cloud
+  → gateway.py (lark-oapi long connection, subscribes to im.message.receive_v1)
+  → messages.db (SQLite queue: de-duplication, drops messages older than 5 minutes, one group handled in order)
+  → hook feishu-new-message (checks the queue every 5 seconds, wakes a worker only for new messages)
+  → Muse worker: reads the message, writes a reply, POST /queue/<id>/reply
+  → queue_api.py (127.0.0.1:8765) → gateway.py sends the message
+  → Feishu cloud → user
 ```
 
-还有一个看门狗 hook `feishu-bridge-watchdog`，每 30 秒检查一次服务和长连接心跳。服务挂了它会自己重启，重启不了才唤醒 agent 处理。见下面的[断线恢复](#断线恢复)。
+There is also a watchdog hook, `feishu-bridge-watchdog`, which checks the services and the long-connection heartbeat every 30 seconds. If a service is down it restarts it itself, and only wakes the agent if the restart fails. See [Outage recovery](#outage-recovery) below.
 
-### 断线恢复
+### Outage recovery
 
-网关进程还在，不代表长连接还连着。所以除了检查进程，还有一套心跳和回补机制：
+A running gateway process does not mean the long connection is still up. So besides checking the process, there is a heartbeat and backfill mechanism:
 
-- **心跳**：网关把连接状态写进 `wss_status.json`，包括是否在线、最近一次心跳和收到事件的时间，以及最近一次回补的结果。在线时每 30 秒刷新一次心跳。
-- **看门狗**：每轮检查 unit 文件、服务状态和队列接口的 `/health`，再看心跳。心跳超过 180 秒没更新，或者文件不存在，就当作断线，重启网关。
-- **断线记录**：看门狗用 hook state 记下每次断线的开始时间和原因。恢复后，如果断了超过 60 秒，会唤醒一次 worker，在飞书里告诉你断了多久、消息补回来没有。60 秒以内的断线不打扰你。一直修不好时，10 分钟内最多唤醒一次，而且修复期间不发通知，等恢复后只发一条。
-- **只留最新一条通知**：恢复通知由 `send_outage_notice.py` 发送。它会先发新通知，发成功后再撤回上一条。上一条的 message_id 记在 `last_outage_notice.json`（运行时状态，已在 `.gitignore` 里）；撤回失败的会留在待撤回清单里，下次运行时重试。这样一天断好几次，飞书里也只留最新一条，最坏情况是新旧两条暂时并存。飞书只能撤回 24 小时内发的消息，超过的旧通知会留着，不再重试。
-- **机器被替换**：机器被替换期间看门狗也停了，恢复后看不到断线过程。这时它会发现 unit 文件不见了，重装 unit 并启动服务，再按心跳文件里最后一次心跳估算断线时长。超过 60 秒照样发恢复通知，原因记为 `vm-replaced`。
-- **启动回补**：网关每次启动时，会通过 HTTP 接口拉取最近 24 小时的消息，把断线期间漏掉的放进队列。按 `message_id` 去重；队列里 24 小时内有相同文字的消息会跳过，避免你重发过之后又回答一遍。私聊需要先设置 `FEISHU_DM_CHAT_ID`；群聊里只补 @ 了机器人的消息。每个会话最多补最近 5 条，更早的补不回来。
+- **Heartbeat**: the gateway writes the connection state to `wss_status.json`, including whether it is online, the time of the last heartbeat and last received event, and the result of the last backfill. While online, the heartbeat is refreshed every 30 seconds.
+- **Watchdog**: each round it checks the unit files, service state, and the queue API's `/health`, then looks at the heartbeat. If the heartbeat has not updated for 180 seconds, or the file does not exist, it treats this as an outage and restarts the gateway.
+- **Outage records**: the watchdog uses hook state to record the start time and cause of each outage. After recovery, if the outage lasted more than 60 seconds, it wakes a worker once to tell you in Feishu how long it was down and whether messages were backfilled. Outages under 60 seconds do not disturb you. If it cannot be fixed, it wakes the agent at most once every 10 minutes, sends no notice while repairing, and sends a single notice after recovery.
+- **Only the latest notice stays**: the recovery notice is sent by `send_outage_notice.py`. It sends the new notice first and recalls the previous one only after the new one is sent. The previous message_id is stored in `last_outage_notice.json` (runtime state, listed in `.gitignore`). Recalls that fail stay in a pending list and are retried on the next run. So even with several outages a day, only the latest notice stays in Feishu; in the worst case the old and new notices briefly coexist. Feishu can only recall messages sent within 24 hours, so older notices stay and are no longer retried.
+- **Machine replaced**: while the machine is being replaced, the watchdog is also down, so it never sees the outage. When it comes back, it notices the unit files are missing, reinstalls them and starts the services, then estimates the outage length from the last heartbeat in the heartbeat file. If it is over 60 seconds, a recovery notice is still sent, with the cause recorded as `vm-replaced`.
+- **Startup backfill**: every time the gateway starts, it fetches the last 24 hours of messages over the HTTP API and queues the ones missed during the outage. It de-duplicates by `message_id`, and skips a message if the queue has the same text within 24 hours, so you do not get a second answer after resending. For direct chat you must set `FEISHU_DM_CHAT_ID` first; in groups, only messages that @mention the bot are backfilled. At most the latest 5 messages per chat are backfilled, and earlier ones are not recovered.
 
-这套机制有两个限制：超过 24 小时的消息、以及每个会话 5 条以外的更早消息补不回来，需要重发；看门狗和网关跑在同一台机器上，机器本身宕机或被替换时，看门狗也会停，只能等机器恢复后再补，断线时长也只能按最后一次心跳估算。
+Two limits apply: messages older than 24 hours, and anything beyond 5 messages per chat, are not recovered and must be resent. The watchdog runs on the same machine as the gateway, so if the machine itself goes down or is replaced, the watchdog stops too, and recovery waits until the machine is back; the outage length can only be estimated from the last heartbeat.
 
-### 队列可靠性
+### Queue reliability
 
-- **认领**：worker 回复前先调用 `POST /queue/<id>/claim`，把消息标为 `processing`。重复认领同一条返回 409，避免两个 worker 各回一次。认领后 5 分钟没有回复，hook 会把它放回 `new`。
-- **先发后标**：`POST /queue/<id>/reply` 先把回复发到飞书，全部成功才标 `done`。发送失败时标 `send_failed`、把原因记进 `send_error` 列，并返回 502。hook 会重新唤醒 `send_failed` 的消息，让 worker 重试。
-- **断点续发**：长回复分块发送，已发出的块数记在 `sent_chunks`。重试时从没发出的块接着发，不会从头重发。
-- **卡住提示**：同一条消息连续唤醒 3 次还没处理完，hook 的 payload 里会带 `stuck: true`。worker 应先跳过它处理后面的消息，再把卡住的原因告诉用户。
-- **输入校验**：`reply_text` 不是字符串、为空或超过 20000 字符，`id` 不是纯数字，都返回 400。
-- **转发去重**：10 分钟内重复推送的同一条转发会被跳过。记录存在 `forwarded_flushed` 表里，网关重启后仍然有效。
-- **并发写入**：`messages.db` 使用 WAL 模式，设了 10 秒 busy_timeout，入队遇到锁冲突会重试 3 次。WAL 会多出 `messages.db-wal` 和 `messages.db-shm` 两个文件（已在 `.gitignore` 里）。备份时先执行 `PRAGMA wal_checkpoint(TRUNCATE)`，或把这两个文件一起拷走。
-- **自动清理**：网关每次启动时，会删除 30 天前已 `done` 的消息（`new`、`send_failed`、`processing` 不动），并清理 7 天前的视频抽帧目录（名字形如 `<文件名>_frames_*`，1 小时内改动过的不删）。抽帧目录也可以手动清理：`python -m feishu_bridge.tools.prune_old_frames [--days 7] [--dry-run]`。清理消息是不可恢复的删除，需要留档的话请先备份 `messages.db`。
+- **Claiming**: before replying, a worker calls `POST /queue/<id>/claim`, which marks the message `processing`. Claiming the same message twice returns 409, so two workers never reply to the same message. If there is no reply within 5 minutes of claiming, the hook puts it back to `new`.
+- **Send before marking done**: `POST /queue/<id>/reply` sends the reply to Feishu first and marks the message `done` only after everything is sent. If sending fails, the message is marked `send_failed`, the reason goes into the `send_error` column, and 502 is returned. The hook wakes `send_failed` messages again so the worker can retry.
+- **Resume partial sends**: a long reply is sent in chunks, and the number of chunks already sent is stored in `sent_chunks`. A retry continues from the chunks not yet sent instead of starting over.
+- **Stuck notice**: if the same message is woken 3 times in a row and still not handled, the hook payload carries `stuck: true`. The worker should skip it, handle the later messages, and then tell the user why it was stuck.
+- **Input validation**: a `reply_text` that is not a string, is empty, or is over 20000 characters, or an `id` that is not purely numeric, returns 400.
+- **Forward de-duplication**: the same forward pushed again within 10 minutes is skipped. Records are stored in the `forwarded_flushed` table and survive a gateway restart.
+- **Concurrent writes**: `messages.db` uses WAL mode with a 10-second busy_timeout, and enqueueing retries 3 times on a lock conflict. WAL adds two files, `messages.db-wal` and `messages.db-shm` (both in `.gitignore`). To back up, run `PRAGMA wal_checkpoint(TRUNCATE)` first, or copy both files too.
+- **Automatic cleanup**: every time the gateway starts, it deletes `done` messages older than 30 days (`new`, `send_failed`, and `processing` are untouched) and cleans video frame directories older than 7 days (named like `<filename>_frames_*`; anything changed within the last hour is kept). You can also clean frame directories by hand: `python -m feishu_bridge.tools.prune_old_frames [--days 7] [--dry-run]`. Deleting messages cannot be undone, so back up `messages.db` first if you need to keep them.
 
-### 目录
+### Directory layout
 
-所有 Python 模块都在 `feishu_bridge/` 包里，按 `python -m feishu_bridge.<包>.<模块>` 运行，运行前设置 `PYTHONPATH` 为仓库根目录（`start.sh`、systemd 和 hook 已经设好）。
+All Python modules are in the `feishu_bridge/` package and run as `python -m feishu_bridge.<package>.<module>`. Set `PYTHONPATH` to the repository root before running them (`start.sh`, systemd, and the hooks already do).
 
-| 模块 | 用途 |
+| Module | Purpose |
 |---|---|
-| `core/gateway.py` | 飞书长连接，收消息入队，发文本、文件、卡片；启动时迁移数据库、清理旧数据、回补漏掉的消息 |
-| `core/queue_api.py` | 本机队列接口：`GET /queue/new`、`POST /queue/<id>/claim`、`/renew`、`/reply`、`/health` |
-| `core/feishu_api.py` | 公共模块：tenant token、统一错误格式、按错误码重试 |
-| `core/feishu_util.py` | 回复分段、Markdown 链接处理、目标 ID 解析 |
-| `core/path_guard.py` | 外发文件路径白名单：只允许 `outgoing/`、下载目录和系统临时目录，`.env`、数据库等一律拒绝 |
-| `core/maintenance.py` | 后台维护：日志轮转、清理残留的 Typing 表情 |
-| `core/doctor.py` | 只读自检，逐项输出 OK / WARN / FAIL，不改文件、不发消息、不打印密钥 |
-| `core/check_scopes.py` | 检查应用开了哪些权限 |
-| `send/send_file.py` / `send/send_image.py` | 发文件、视频、音频、图片（WebP 要先转 PNG） |
-| `send/send_card.py` | 发卡片消息，短回复发文本，长回复发卡片 |
-| `send/typing_indicator.py` | 在原消息上加或删 Typing 表情，表示正在处理 |
-| `send/recall_message.py` | 撤回机器人自己发的消息（24 小时内） |
-| `send/send_outage_notice.py` | 发断线恢复通知，发成功后再撤回上一条，飞书里只留最新一条 |
-| `tools/muse_poll.py` | 打印队列里的消息，调试用，不调用 Muse |
-| `tools/mention.py` | @ 的格式处理（文本和卡片两种写法） |
-| `tools/fetch_resource.py` | 下载消息里的图片、文件、视频、音频，边下边计数，超过 30MB 立即中止、不写盘 |
-| `tools/extract_pdf.py` / `tools/extract_video.py` | 抽取 PDF 的文字层、视频抽帧（PDF 内容识别由 Muse 完成）。视频抽帧的 ffprobe 限时 30 秒、ffmpeg 限时 300 秒，超时会报错退出 |
-| `tools/prune_old_frames.py` | 清理视频抽帧产生的旧目录，网关启动时自动运行一次，也可手动运行 |
-| `tools/create_task.py` / `tools/task.py` | 建任务（可带一个提醒）；查询、修改、完成任务，管理子任务 |
-| `tools/create_doc.py` | 新建文档并写入 Markdown，默认分享给你 |
-| `tools/doc_comments.py` | 文档评论 |
-| `tools/chat.py` | 建群、拉人、解散群、读写群公告 |
-| `tools/forward.py` | 转发、合并转发、撤回 |
-| `tools/read_history.py` / `tools/read_context.py` | 读聊天记录；读同一会话的近期消息作上下文，`/clear` 可截断 |
-| `tools/wiki.py` / `tools/drive.py` / `tools/bitable.py` | 知识库、云盘、多维表格 |
-| `tools/group_assistant.py` | 群聊助手：@ 机器人提任务、生成群纪要时用的取数和本地压缩 |
-| `tools/intent_classifier.py` | 给每条消息打意图标签（只记录，不改变路由） |
-| `tools/fast_path.py` | 快路径：查天气等固定命令不唤醒 Muse，由脚本直接回复；也负责执行卡片确认动作 |
-| `tools/get_weather.py` / `tools/get_market.py` | 菜单用的天气和大盘取数脚本 |
-| `hooks/` | 两个 hook 的脚本和 worker prompt |
-| `systemd/` | systemd 服务模板和安装脚本 |
-| `MENU.md` | 机器人菜单和预设文本的对应关系 |
-| `research/feishu-muse-skill-draft.md` | 给 worker 用的操作手册草稿，包括脚本用法和飞书接口的各种坑 |
+| `core/gateway.py` | Feishu long connection; receives messages into the queue; sends text, files, and cards; migrates the database, cleans old data, and backfills missed messages at startup |
+| `core/queue_api.py` | Local queue API: `GET /queue/new`, `POST /queue/<id>/claim`, `/renew`, `/reply`, `/health` |
+| `core/feishu_api.py` | Shared module: tenant token, unified error format, retries by error code |
+| `core/feishu_util.py` | Reply splitting, Markdown link handling, target ID parsing |
+| `core/path_guard.py` | Path allowlist for outgoing files: only `outgoing/`, the download directory, and the system temp directory are allowed; `.env`, databases, and similar are always rejected |
+| `core/maintenance.py` | Background maintenance: log rotation and cleanup of leftover Typing reactions |
+| `core/doctor.py` | Read-only self-check that prints OK / WARN / FAIL per item. It changes no files, sends no messages, and prints no secrets |
+| `core/check_scopes.py` | Checks which permissions the app has |
+| `send/send_file.py` / `send/send_image.py` | Send files, video, audio, and images (WebP must be converted to PNG first) |
+| `send/send_card.py` | Send a card message; short replies go as text and long replies as cards |
+| `send/typing_indicator.py` | Add or remove the Typing reaction on the original message to show it is being processed |
+| `send/recall_message.py` | Recall a message the bot sent (within 24 hours) |
+| `send/send_outage_notice.py` | Send the outage recovery notice and recall the previous one after the new one is sent, so only the latest stays in Feishu |
+| `tools/muse_poll.py` | Print the messages in the queue, for debugging; does not call Muse |
+| `tools/mention.py` | @mention formatting (both the text and the card form) |
+| `tools/fetch_resource.py` | Download images, files, video, and audio from a message; counts bytes while downloading and aborts immediately over 30 MB without writing to disk |
+| `tools/extract_pdf.py` / `tools/extract_video.py` | Extract a PDF's text layer and video frames (Muse itself reads the PDF content). The video frame step limits ffprobe to 30 seconds and ffmpeg to 300 seconds and exits with an error on timeout |
+| `tools/prune_old_frames.py` | Clean old directories left by video frame extraction. Runs once at gateway startup and can also be run by hand |
+| `tools/create_task.py` / `tools/task.py` | Create tasks (with one reminder); query, update, and complete tasks; manage subtasks |
+| `tools/create_doc.py` | Create a doc and write Markdown into it, shared with you by default |
+| `tools/doc_comments.py` | Doc comments |
+| `tools/chat.py` | Create groups, add members, dissolve groups, read and write announcements |
+| `tools/forward.py` | Forward, merge-forward, recall |
+| `tools/read_history.py` / `tools/read_context.py` | Read chat history; read recent messages from the same chat as context, and `/clear` cuts it off |
+| `tools/wiki.py` / `tools/drive.py` / `tools/bitable.py` | Wiki, Drive, Bitable |
+| `tools/group_assistant.py` | Group assistant: data fetching and local compression for @mention task creation and group minutes |
+| `tools/intent_classifier.py` | Tags each message with an intent (logging only; does not change routing) |
+| `tools/fast_path.py` | Fast path: fixed commands such as the weather are answered directly by a script without waking Muse; it also runs card confirmation actions |
+| `tools/get_weather.py` / `tools/get_market.py` | Weather and market data scripts used by the bot menu |
+| `hooks/` | The two hook scripts and the worker prompts |
+| `systemd/` | systemd service templates and the install script |
+| `MENU.md` | How the bot menu maps to preset texts |
+| `research/feishu-muse-skill-draft.md` | A draft operations manual for the worker, covering script usage and Feishu API pitfalls |
 
-## 安全
+## Security
 
-- `.env` 已经在 `.gitignore` 里，不要提交。App Secret、token 和 `QUEUE_API_KEY` 只放在 `.env` 或服务器的环境变量里。
-- `ALLOWED_OPEN_IDS` 先只填你自己。
-- `messages.db` 和 `downloads/` 里是飞书消息原文和文件，只放在自己的机器上，定期清理。
-- 删群、删文件、删记录都必须加 `--confirm` 才会执行。`chat.py` 不会删除 `FEISHU_DM_CHAT_ID` 对应的私聊；没设置这个变量时，脚本分不清哪个是私聊，所以默认拒绝删群。确认要删的不是私聊时，可以再加 `--allow-unprotected` 放行。
+- `.env` is already in `.gitignore`. Do not commit it. Keep the App Secret, tokens, and `QUEUE_API_KEY` only in `.env` or in the server's environment variables.
+- Start `ALLOWED_OPEN_IDS` with only yourself.
+- `messages.db` and `downloads/` hold the raw Feishu messages and files. Keep them on your own machine and clean them regularly.
+- Deleting a group, a file, or a record always needs `--confirm`. `chat.py` will not delete the direct chat that `FEISHU_DM_CHAT_ID` points to. If this variable is not set, the script cannot tell which chat is the direct chat, so it refuses to delete groups by default. When you are sure the chat is not the direct chat, add `--allow-unprotected` to allow it.
 
-## 参与贡献
+## Contributing
 
-欢迎提 issue 和 Pull Request，流程和要求见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要公开发 issue。
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the process and requirements. Report security problems privately as described in [SECURITY.md](SECURITY.md), and do not open a public issue.
 
-## 常见问题
+## FAQ
 
-### 接口报 99991672
+### The API returns 99991672
 
-缺权限。先跑 `check_scopes.py` 看缺了哪项，到飞书后台开通，然后创建版本并发布。不要反复重试同一个调用。
+A permission is missing. Run `check_scopes.py` to see which one, enable it in the Feishu console, then create a version and publish it. Do not keep retrying the same call.
 
-### 长连接连不上，报 `SSL: WRONG_VERSION_NUMBER` 之类的错误
+### The long connection fails with an error like `SSL: WRONG_VERSION_NUMBER`
 
-说明机器出网需要走 HTTPS 代理。`gateway.py` 会读取环境变量里的代理设置。用 systemd 运行时，要把 `HTTPS_PROXY` 写进 `/etc/environment`，服务从这里读环境变量。
+Your machine needs an HTTPS proxy to reach the internet. `gateway.py` reads proxy settings from environment variables. When running under systemd, put `HTTPS_PROXY` in `/etc/environment`, because the service reads its environment from there.
 
-### 知识库搜索或任务搜索报 99991663 / 99991672
+### Wiki search or task search returns 99991663 / 99991672
 
-这两个接口只接受 `user_access_token`。用 tenant token 调用，就算权限开了也会被拒，需要通过 OAuth 拿到用户 token，填到 `FEISHU_USER_ACCESS_TOKEN`。
+These two APIs only accept a `user_access_token`. With a tenant token they are rejected even when the scope is enabled. Get a user token through OAuth and put it in `FEISHU_USER_ACCESS_TOKEN`.
 
-### `check_scopes.py` 显示某个权限“仅 user 身份”
+### `check_scopes.py` shows a permission as "user identity only"
 
-同一个权限可能分别授权给 tenant 身份和 user 身份。这个项目用 tenant token 调接口，所以原则上需要 tenant 身份的授权。不过“仅 user 身份”不代表 tenant 调用一定失败，最终以实际调用结果为准。
+The same permission can be granted separately to the tenant identity and the user identity. This project calls the API with a tenant token, so in principle it needs the tenant grant. But "user identity only" does not mean a tenant call will definitely fail; the actual call result decides.
 
-### 回复被拆成了好几条
+### A reply was split into several messages
 
-回复超过 4000 字会分段发送，这是正常的，@ 只出现在第一段。
+Replies over 4000 characters are sent in parts. This is normal, and the @mention only appears in the first part.
 
-### `queue_api.py` 一启动就退出
+### `queue_api.py` exits as soon as it starts
 
-多半是 `.env` 里的 `QUEUE_API_KEY` 是空的。接口没有密钥就等于没有鉴权，所以默认拒绝启动。填上密钥即可；只在本机调试时，才用 `QUEUE_API_ALLOW_NO_AUTH=1` 临时放行。
+Most likely `QUEUE_API_KEY` in `.env` is empty. An API without a secret is the same as having no authentication, so it refuses to start by default. Set a secret. Use `QUEUE_API_ALLOW_NO_AUTH=1` only for temporary local debugging.
 
-### 回复显示发送失败（接口返回 502）
+### A reply shows as failed to send (the API returned 502)
 
-飞书那边没发出去，消息被标成 `send_failed`，原因在 `messages.db` 的 `send_error` 列。hook 会再次唤醒 worker 重试，已发出的分块不会重发。多次重试仍失败时，先看原因，常见的是权限不足或机器人不在群里。
+Feishu did not accept the message, and it was marked `send_failed`, with the reason in the `send_error` column of `messages.db`. The hook wakes the worker again to retry, and chunks already sent are not resent. If it still fails after several retries, check the reason first; the usual causes are missing permissions or the bot not being in the group.
 
-### 升级后多出 `messages.db-wal` 和 `messages.db-shm`
+### `messages.db-wal` and `messages.db-shm` appeared after an upgrade
 
-这是 WAL 模式的正常附加文件，不要单独删除或只拷贝 `messages.db`。备份方法见[队列可靠性](#队列可靠性)。旧库里缺的列和索引，网关或 `queue_api.py` 启动时会自动补上，不需要手工迁移。
+These are normal companion files in WAL mode. Do not delete them or copy `messages.db` alone. See [Queue reliability](#queue-reliability) for how to back up. Missing columns and indexes in an old database are added automatically when the gateway or `queue_api.py` starts, so no manual migration is needed.
 
-### 服务挂了
+### A service is down
 
-先看 `systemctl status feishu-gateway feishu-queue-api`，再看 `wss_status.json` 里的 `connected` 和 `last_heartbeat_at`。看门狗 hook 每 30 秒会检查一次并尝试恢复，恢复不了才唤醒 agent。网关重启后会自动补回最近 24 小时漏掉的消息（私聊，以及群里 @ 机器人的），更早的需要重发。
+First run `systemctl status feishu-gateway feishu-queue-api`, then check `connected` and `last_heartbeat_at` in `wss_status.json`. The watchdog hook checks every 30 seconds and tries to recover, and only wakes the agent if it cannot. After the gateway restarts, it automatically backfills messages missed in the last 24 hours (direct chat, and messages that @mention the bot in groups). Anything older must be resent.
 
-## 免责声明
+## Disclaimer
 
-- 这是个人开发的非官方项目，与飞书、北京飞书科技有限公司、字节跳动以及 Muse 都没有任何关联，也没有得到它们的认可或支持。“飞书”“Lark”“Muse”等名称和商标归各自的所有者。
-- 使用这个项目需要你自己申请飞书应用，并遵守 [飞书开放平台](https://open.feishu.cn) 的相关协议、你所在组织的规定，以及当地的法律法规。
-- 机器人会读取和保存聊天内容和文件。部署之前，请确认你有权处理这些数据，并告知群里的其他成员。
-- 软件按“现状”提供，不做任何担保。因使用它造成的数据丢失、账号受限、产生费用或其他损失，由使用者自行承担。详见 [LICENSE](LICENSE)。
+- This is an unofficial personal project. It has no affiliation with, and is not endorsed or supported by, Feishu, Beijing Feishu Technology Co., Ltd., ByteDance, or Muse. Names and trademarks such as "Feishu", "Lark", and "Muse" belong to their respective owners.
+- To use this project you must create your own Feishu app and comply with the [Feishu Open Platform](https://open.feishu.cn) agreements, your organization's rules, and local laws and regulations.
+- The bot reads and stores chat content and files. Before deploying, make sure you have the right to handle this data, and tell the other members of the groups it is in.
+- The software is provided "as is", without warranty of any kind. You are responsible for any data loss, account restrictions, costs, or other losses caused by using it. See [LICENSE](LICENSE).
 
-## 致谢
+## Acknowledgements
 
-- [m1heng/clawdbot-feishu](https://github.com/m1heng/clawdbot-feishu)（MIT）：权限清单、去重和过期规则、@ 格式、正在处理提示、错误重试策略等设计参考了这个项目，没有复制它的代码。
-- 腾讯云开发者社区文章[《OpenClaw 接入飞书十步法》](https://cloud.tencent.com/developer/article/2649054)：网关的长连接写法参考了这篇文章。
-- [lark-oapi](https://github.com/larksuite/oapi-sdk-python)：飞书官方 Python SDK。
+- [m1heng/clawdbot-feishu](https://github.com/m1heng/clawdbot-feishu) (MIT): the permission list, the de-duplication and expiry rules, the @mention format, the processing indicator, and the error retry strategy were designed with reference to this project. No code was copied from it.
+- The Tencent Cloud Developer Community article "OpenClaw Feishu Integration in Ten Steps" ([link](https://cloud.tencent.com/developer/article/2649054), in Chinese): the gateway's long-connection approach followed this article.
+- [lark-oapi](https://github.com/larksuite/oapi-sdk-python): the official Feishu Python SDK.
 
-## 许可证
+## License
 
 [MIT](LICENSE) © 2026 ysenman
 
-## LINUX DO社区
+## LINUX DO community
 
-感谢[Linux.do](https://linux.do/)社区的支持。
+Thanks to the [Linux.do](https://linux.do/) community for its support.
 
-## NodeLoc社区
+## NodeLoc community
 
-感谢[NodeLoc](https://www.nodeloc.com/)社区的支持。
+Thanks to the [NodeLoc](https://www.nodeloc.com/) community for its support.
