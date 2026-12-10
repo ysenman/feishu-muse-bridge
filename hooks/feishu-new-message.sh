@@ -53,7 +53,7 @@ c.commit()
 cols = {r[1] for r in c.execute(\"PRAGMA table_info(messages)\").fetchall()}
 opt = ((\"send_attempts\", \"0\"), (\"retry_at\", \"0\"), (\"first_attempt_at\", \"0\"), (\"needs_agent\", \"1\"), (\"last_wake_at\", \"0\"), (\"wake_attempts\", \"0\"))
 sel = \", \".join(cn if cn in cols else dflt + \" AS \" + cn for cn, dflt in opt)
-rows = c.execute(\"SELECT id, message_id, message_type, content, source, fast_path_failed_at, status, \" + sel + \" FROM messages WHERE status IN ('new', 'send_failed') ORDER BY id ASC LIMIT 50\").fetchall()
+rows = c.execute(\"SELECT id, message_id, message_type, content, source, fast_path_failed_at, status, \" + sel + \" FROM messages WHERE status IN ('new', 'send_failed') ORDER BY CASE WHEN trim(content) LIKE '/stop%' OR trim(content) LIKE '/new%' THEN 0 ELSE 1 END, id ASC LIMIT 50\").fetchall()
 print(json.dumps([{'id': r[0], 'message_id': r[1], 'message_type': r[2], 'content': r[3], 'source': r[4], 'fast_path_failed_at': r[5], 'status': r[6], 'send_attempts': r[7] or 0, 'retry_at': r[8] or 0, 'first_attempt_at': r[9] or 0, 'needs_agent': r[10] or 0, 'last_wake_at': r[11] or 0, 'wake_attempts': r[12] or 0} for r in rows], ensure_ascii=False))
 " "$DB" 2>"$PY_ERR_FILE"); then
   PY_ERR="$(head -c 500 "$PY_ERR_FILE")"
@@ -151,6 +151,15 @@ c.commit()
     log "feishu wake record failed" "$(jq -cn --arg error "$(head -c 300 "$wake_err")" --argjson id "$row_id" '{id: $id, error: $error}')" || true
   fi
   rm -f "$wake_err"
+  # 第三次及以上唤醒仍未解决——确定性卡死告知。
+  # fast_path stuck 每行只发一次（stuck_sent 表），worker 收到
+  # stuck:true 的 payload 后不再重复告知，只处理/汇报。发送失败不
+  # 阻塞唤醒（worker 的 stuck 汇报仍是兜底）。
+  if [[ "$stuck" == "true" ]] && executor_available; then
+    if ! PYTHONPATH="$BRIDGE_DIR" "$FP_PY" -m feishu_bridge.tools.fast_path stuck "$row_id" >/dev/null 2>&1; then
+      log "feishu stuck notice failed" "$(jq -cn --argjson id "$row_id" '{id: $id}')" || true
+    fi
+  fi
   local payload
   payload=$(printf '%s' "$row_json" | jq -c --argjson stuck "$stuck" '. + {stuck: $stuck}')
   log "new feishu message" "$payload"

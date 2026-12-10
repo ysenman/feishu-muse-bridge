@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """快路径命令与确定性执行器（phase 2，P3a/P3b）。
 
-用法（被 hook 调用，见 feishu-new-message.sh）：
+用法（被 hook 调用，见 feishu-new-message.sh；progress 由 worker 调）：
     fast_path.py interim <row_id>       # 可能触发的 interim 回复（不 claim 行）
     fast_path.py card-action <row_id>   # 确定性执行卡片动作
     fast_path.py handle <row_id>        # 快路径命令：分类 → claim → 执行 → 回复
+    fast_path.py progress <row_id> "<text>"  # 长任务进度（不 claim 行；
+       # 5 分钟内最多发一次，每行最多 6 次；行已 done 时不发）
+    fast_path.py stuck <row_id>         # 卡死告知（不 claim 行；每行只发一次）
 
 退出码：
     0  已处理（interim 已发或无需发；卡片动作已完成终态，含失败态卡片；
-       快路径命令已回复）
+       快路径命令已回复；progress/stuck 已发或无需发）
     1  出错（hook 静默，行由 claim 超时或下次轮询处理）
     2  未走快路径 / 未知动作类型（hook 回落唤醒 agent；仅 handle/card-action）
 
@@ -170,6 +173,59 @@ def execute_command(name, params):
     raise ValueError(f"unknown fast-path command: {name}")
 
 
+def _cmd_control(row_id, row, control, elapsed_ms):
+    """控制命令 /stop、/new。
+
+    先 claim 本行（409 静默退出），再执行、再 /reply；任一步失败都
+    release 回落 worker，不留半截状态。
+    - /stop：把同一会话里正在处理（processing）的行置为 cancelled——
+      它们的 worker 随后 /reply 会拿 409，等于停掉了；残留的 Typing
+      由 maintenance.sweep_ack_reactions 定期清理。
+    - /new：把 chat_context_cutoff 写到本行 id（与 /clear 同款），
+      之后 read_context 只读本行之后的记录。
+    """
+    status = _claim(row_id)
+    if status == 409:
+        _log("handle", row_id, "skipped", "claim 409", ms=elapsed_ms())
+        return 0
+    if status != 200:
+        _log("handle", row_id, "error", f"claim {status}", ms=elapsed_ms())
+        return 1
+    chat_id = row["chat_id"]
+    if control == "/stop":
+        conn = _connect()
+        try:
+            conn.execute(
+                "UPDATE messages SET status='cancelled'"
+                " WHERE chat_id=? AND status='processing' AND id!=?",
+                (chat_id, row_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        reply_text = "已停止当前任务。"
+    else:  # /new
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO chat_context_cutoff"
+                " (chat_id, cutoff_id) VALUES (?, ?)",
+                (chat_id, row_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        reply_text = "好的，已开始一段新对话，之前的上下文不再参考。"
+    rstatus, body = _reply(row_id, reply_text, handled_by="fast-path:control")
+    if rstatus == 200 and (body or {}).get("sent_to_feishu"):
+        _log("handle", row_id, "done", control, ms=elapsed_ms())
+        return 0
+    _release(row_id, reason="fast_path_failed")
+    _log("handle", row_id, "fallback",
+         f"{control}: reply {rstatus}", ms=elapsed_ms())
+    return 2
+
+
 def cmd_handle(row_id):
     """快路径命令处理（D-F3-05）。
 
@@ -202,6 +258,12 @@ def cmd_handle(row_id):
     # （旧消息按当前时间回答会错）；失败过的行只走 agent（D-F3-02/03）。
     if row["status"] != "new" or (row["message_type"] or "") != "text":
         return 2
+    # 控制命令 /stop、/new 先于一切——它们不是查询，
+    # 回补来的也照办（停掉的任务、清掉的上下文都以当前状态为准）。
+    from feishu_bridge.tools.intent_classifier import normalize_text
+    control = normalize_text(row["content"] or "")
+    if control in ("/stop", "/new"):
+        return _cmd_control(row_id, row, control, elapsed_ms)
     if (row["source"] or "") == "backfill":
         return 2
     if row["fast_path_failed_at"]:
@@ -282,6 +344,7 @@ def _update_daily_summary():
         "date": today, "hits": 0, "fallbacks": 0,
         "fallback_reasons": {}, "interim_sent": 0,
         "card_action_done": 0, "card_action_fallback": 0,
+        "progress_sent": 0, "stuck_sent": 0,
         "alert": False,
     }
     try:
@@ -308,6 +371,10 @@ def _update_daily_summary():
                 summary["fallback_reasons"].get(key, 0) + 1)
         elif command == "interim" and result == "sent":
             summary["interim_sent"] += 1
+        elif command == "progress" and result == "sent":
+            summary["progress_sent"] += 1
+        elif command == "stuck" and result == "sent":
+            summary["stuck_sent"] += 1
         elif command == "card-action" and result == "done":
             summary["card_action_done"] += 1
         elif command == "card-action" and result == "fallback":
@@ -339,6 +406,150 @@ def _log(command, row_id, result, reason="", ms=None):
 
 def _now_ms():
     return int(time.time() * 1000)
+
+
+# ---------------------------------------------------------------------------
+# 长任务进度与卡死告知——与 interim 同款“不 claim 行、
+# 直接调 gateway.send_text 发文本”机制，区别在去重表与节流：
+# - progress_sent：每行进度记录（message_id, sent_at_ms），5 分钟内
+#   最多发一次，每行最多 6 次；表由本模块自建（CREATE TABLE IF NOT
+#   EXISTS），不依赖 DB 迁移，hook 不读此表，无部署顺序问题。
+# - stuck_sent：每行只发一次的卡死告知（message_id 主键）。
+# ---------------------------------------------------------------------------
+PROGRESS_MIN_INTERVAL_SECS = 300
+PROGRESS_MAX_PER_ROW = 6
+MAX_PROGRESS_TEXT_LEN = 200
+
+
+def _ensure_notice_tables(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS progress_sent ("
+        " message_id TEXT NOT NULL, sent_at_ms INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS stuck_sent ("
+        " message_id TEXT PRIMARY KEY, sent_at_ms INTEGER NOT NULL DEFAULT 0)"
+    )
+
+
+def _send_text_no_claim(row_id):
+    """读行并返回 (chat_id, message_id, content, status)，行不存在返回 None。"""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT chat_id, message_id, content, status FROM messages"
+            " WHERE id=?",
+            (row_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    return row["chat_id"], row["message_id"], row["content"] or "", row["status"]
+
+
+def _send_via_gateway(chat_id, text):
+    """直接调 gateway.send_text 发文本。成功返回 True，失败返回 False。"""
+    try:
+        from feishu_bridge.core.gateway import send_text
+    except ImportError:
+        return False
+    try:
+        send_text(chat_id, text)
+    except Exception:  # noqa: BLE001（FeishuError 或网络错误）
+        return False
+    return True
+
+
+def cmd_progress(row_id, text):
+    """发长任务进度（不 claim 行）。返回 0。"""
+    t0 = time.time()
+    text = (text or "").strip()
+    if len(text) > MAX_PROGRESS_TEXT_LEN:
+        text = text[:MAX_PROGRESS_TEXT_LEN]
+    got = _send_text_no_claim(row_id)
+    if got is None:
+        _log("progress", row_id, "error", "row not found",
+             ms=int((time.time() - t0) * 1000))
+        return 1
+    chat_id, message_id, _, status = got
+    if not text or status == "done":
+        return 0
+    conn = _connect()
+    try:
+        _ensure_notice_tables(conn)
+        rows = conn.execute(
+            "SELECT sent_at_ms FROM progress_sent WHERE message_id=?"
+            " ORDER BY sent_at_ms DESC",
+            (message_id,),
+        ).fetchall()
+        if len(rows) >= PROGRESS_MAX_PER_ROW:
+            return 0
+        if rows and _now_ms() - rows[0][0] < PROGRESS_MIN_INTERVAL_SECS * 1000:
+            return 0
+    finally:
+        conn.close()
+    if not _send_via_gateway(chat_id, text):
+        _log("progress", row_id, "error", "send failed",
+             ms=int((time.time() - t0) * 1000))
+        return 1
+    conn = _connect()
+    try:
+        conn.execute(
+            "INSERT INTO progress_sent (message_id, sent_at_ms)"
+            " VALUES (?, ?)",
+            (message_id, _now_ms()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _log("progress", row_id, "sent", text[:40],
+         ms=int((time.time() - t0) * 1000))
+    return 0
+
+
+def cmd_stuck(row_id):
+    """发卡死告知（不 claim 行；每行只发一次）。返回 0。"""
+    t0 = time.time()
+    got = _send_text_no_claim(row_id)
+    if got is None:
+        _log("stuck", row_id, "error", "row not found",
+             ms=int((time.time() - t0) * 1000))
+        return 1
+    chat_id, message_id, content, status = got
+    if status == "done":
+        return 0
+    conn = _connect()
+    try:
+        _ensure_notice_tables(conn)
+        sent = conn.execute(
+            "SELECT 1 FROM stuck_sent WHERE message_id=?", (message_id,)
+        ).fetchone()
+        if sent:
+            return 0
+    finally:
+        conn.close()
+    snippet = (content or "").strip().replace("\n", " ")[:40]
+    text = "这条消息处理卡住了（已尝试多次仍未完成），正在重试；如果着急可以重发一次。"
+    if snippet:
+        text = f"这条消息处理卡住了：{snippet}……正在重试；如果着急可以重发一次。"
+    if not _send_via_gateway(chat_id, text):
+        _log("stuck", row_id, "error", "send failed",
+             ms=int((time.time() - t0) * 1000))
+        return 1
+    conn = _connect()
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO stuck_sent (message_id, sent_at_ms)"
+            " VALUES (?, ?)",
+            (message_id, _now_ms()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _log("stuck", row_id, "sent", snippet,
+         ms=int((time.time() - t0) * 1000))
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -700,14 +911,21 @@ def cmd_card_action(row_id):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("interim", "card-action", "handle"):
+    for name in ("interim", "card-action", "handle", "stuck"):
         p = sub.add_parser(name)
         p.add_argument("row_id", type=int)
+    p = sub.add_parser("progress")
+    p.add_argument("row_id", type=int)
+    p.add_argument("text")
     args = parser.parse_args()
     if args.command == "interim":
         return cmd_interim(args.row_id)
     if args.command == "card-action":
         return cmd_card_action(args.row_id)
+    if args.command == "progress":
+        return cmd_progress(args.row_id, args.text)
+    if args.command == "stuck":
+        return cmd_stuck(args.row_id)
     return cmd_handle(args.row_id)
 
 

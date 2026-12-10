@@ -151,6 +151,8 @@ def init_db(path: str) -> sqlite3.Connection:
         # 次数（last_wake_at / wake_attempts），与 queue_api 同款。
         ("last_wake_at", "ALTER TABLE messages ADD COLUMN last_wake_at INTEGER DEFAULT 0"),
         ("wake_attempts", "ALTER TABLE messages ADD COLUMN wake_attempts INTEGER DEFAULT 0"),
+        # 重试耗尽失败告知已发送标记，与 queue_api 同款。
+        ("failure_notified", "ALTER TABLE messages ADD COLUMN failure_notified INTEGER DEFAULT 0"),
     ):
         if col not in cols:
             try:
@@ -237,6 +239,17 @@ def init_db(path: str) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS interim_sent (
             message_id TEXT PRIMARY KEY,
             sent_at_ms INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    # 非白名单 @ 告知去重表——同一人每天只回一句，
+    # 防刷屏。表由网关自建，不依赖迁移。
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS nonwhitelist_notice (
+            open_id TEXT NOT NULL,
+            day TEXT NOT NULL,
+            PRIMARY KEY (open_id, day)
         )
         """
     )
@@ -812,10 +825,12 @@ def enqueue(message_id, chat_id, open_id, message_type, content, file_key="", fi
                 )
                 DB.commit()
                 inserted = cur.rowcount == 1
-                # D1：实时入队成功后加 Typing 表情（回补 source='backfill'
-                # 与卡片动作行 message_type='card_action' 不加；线程内做，
-                # 不占事件应答时间）。
-                if inserted and source == "wss" and message_type != "card_action":
+                # D1：入队成功后加 Typing 表情（实时 source='wss' 与
+                # 回补 source='backfill' 都加；卡片动作行
+                # message_type='card_action' 不加；线程内做，
+                # 不占事件应答时间）。回补消息此前被排除在外，导致
+                # 断线期间的消息恢复后无状态信号。
+                if inserted and source in ("wss", "backfill") and message_type != "card_action":
                     _add_ack_reaction_bg(message_id, chat_id, chat_type)
                 return inserted
         except sqlite3.OperationalError as exc:
@@ -1602,6 +1617,47 @@ def send_text(chat_id: str, text: str, uuid: str | None = None) -> str:
     return message_id or ""
 
 
+def _maybe_notify_nonwhitelist(open_id: str, chat_id: str) -> None:
+    """非白名单 @ 告知：同一 open_id 每天只发一次固定说明。
+
+    发失败不抛错、不阻塞网关（调用方已决定丢弃本条消息）。表不存在
+    的旧库先建表（与 init_db 同款 CREATE TABLE IF NOT EXISTS）。
+    """
+    if not open_id:
+        return
+    day = time.strftime("%Y-%m-%d")
+    try:
+        conn = sqlite3.connect(CONFIG.db_path, timeout=10)
+    except sqlite3.Error as exc:
+        print(f"[nonwhitelist-notice] db open failed: {exc}")
+        return
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS nonwhitelist_notice ("
+            " open_id TEXT NOT NULL, day TEXT NOT NULL,"
+            " PRIMARY KEY (open_id, day))"
+        )
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO nonwhitelist_notice (open_id, day)"
+            " VALUES (?, ?)",
+            (open_id, day),
+        )
+        conn.commit()
+        if cur.rowcount != 1:
+            return
+    except sqlite3.Error as exc:
+        print(f"[nonwhitelist-notice] db failed: {exc}")
+        return
+    finally:
+        conn.close()
+    try:
+        send_text(chat_id,
+                  "你好，我是 Muse 的飞书助手，目前只为已开通的成员服务。"
+                  "请联系已开通的成员把你的账号加入白名单后再试。")
+    except Exception as exc:  # noqa: BLE001（飞书发送失败不阻塞网关）
+        print(f"[nonwhitelist-notice] send failed: {exc}")
+
+
 def _process_message(data: P2ImMessageReceiveV1, fetch_parent=None,
                      fetch_forwarded=None) -> None:
     """单条消息的实际处理：白名单、过期丢弃、转发合并、引用拼接、入队。
@@ -1615,6 +1671,14 @@ def _process_message(data: P2ImMessageReceiveV1, fetch_parent=None,
     sender = data.event.sender
     open_id = sender.sender_id.open_id if sender and sender.sender_id else ""
     if CONFIG.allowed_open_ids and open_id not in CONFIG.allowed_open_ids:
+        # 非白名单不再全程静默。私聊、或群里 @ 了
+        # 机器人时回一句固定说明（同一人每天只回一次，见
+        # _maybe_notify_nonwhitelist）；群里没 @ 的照旧静默丢弃，
+        # 否则每句群聊都会触发一次回复。
+        if not should_shunt(msg.chat_id, getattr(msg, "chat_type", None),
+                            getattr(msg, "mentions", None),
+                            SHUNT.get_bot_open_id(), CONFIG.dm_chat_id):
+            _maybe_notify_nonwhitelist(open_id, msg.chat_id)
         print(f"[skip] open_id not allowed: {open_id}")
         return
     # 只处理用户发来的消息，跳过机器人自己发的回显

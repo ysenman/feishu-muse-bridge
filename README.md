@@ -30,7 +30,10 @@ Besides chatting, it can send and receive files, read PDFs, send voice messages,
 | Message queue | De-duplicates by `message_id`, drops messages older than 5 minutes (so a gateway restart does not replay them), and handles each group in order. A reply is claimed first; failed sends are marked and retried. See [Queue reliability](#queue-reliability) |
 | Forwarded messages | Reads the full forwarded content, merges messages that follow within 1.5 seconds, and replies once |
 | Quoted replies | When you reply to a message, the quoted content is passed to the worker too |
-| Processing indicator | Adds a Typing reaction to the original message when the worker starts, and removes it after the reply |
+| Processing indicator | Adds a Typing reaction to the original message when it is queued (backfilled messages too), and removes it after the reply |
+| Stop and new conversation | `/stop` cancels the tasks being processed in that chat (their replies are then rejected, so nothing more is sent). `/new` starts a new conversation: earlier messages are no longer read as context, but Muse's own memory is not cleared. A script handles both without waking Muse |
+| Progress and failure notices | While a long task runs, the worker sends a short progress message (about 2 minutes in, then at most once every 5 minutes, up to 6 per message). If a message is still not handled after 3 wake-ups, or a reply cannot be sent after all retries, the bridge sends one notice into the chat |
+| People outside the allowlist | Someone who is not in `ALLOWED_OPEN_IDS` gets one fixed reply per day (in a direct chat, or when they @mention the bot in a group). Other group messages are still ignored silently |
 | Long replies | Replies over 4000 characters are split automatically, with the @mention only in the first part. Short replies go out as text, long ones as a card |
 | Images, files, audio and video | Can receive and send them. Up to 30 MB per file; if sending fails, a text notice is sent instead |
 | PDF | A received PDF is downloaded and handed to Muse to read. PDFs of about 8 MB have been tested and work |
@@ -42,6 +45,7 @@ Besides chatting, it can send and receive files, read PDFs, send voice messages,
 | Chat history | Read a single message or list recent messages |
 | Scope check | `check_scopes.py` lists granted and missing permissions by feature |
 | Error handling | A unified error format (with code and log_id). Only error codes that are clearly retryable are retried |
+| Scheduled-task templates | `crons/` has two ready-to-use Muse scheduled tasks: a reminder for background approvals, and a daily self-check that messages you only when something fails |
 
 ## How Muse and Feishu work together
 
@@ -73,7 +77,7 @@ This project only moves messages and calls Feishu APIs. The thinking is done by 
 
 - Replies are asynchronous, usually within 1 minute. It is not suited to cases that need an instant reply.
 - Received voice messages cannot be understood, and videos have no audio. See [How it works and limitations](#how-it-works-and-limitations).
-- By default the bot only serves people in `ALLOWED_OPEN_IDS`, and in groups you must @mention it.
+- By default the bot only serves people in `ALLOWED_OPEN_IDS`, and in groups you must @mention it. Anyone else gets a one-line notice once a day, and nothing is queued.
 - Muse can be wrong. For actions that delete things or send things out, ask it to restate the action and confirm first.
 
 ## How it works and limitations
@@ -189,6 +193,13 @@ The `feishu-new-message` prompt already covers how to handle each kind of messag
 
 If your environment has no hooks, you can use a scheduled job instead: every 3 to 5 minutes call `GET /queue/new`, and after writing a reply call `POST /queue/<id>/reply` with the header `X-Api-Key: <QUEUE_API_KEY>`. The result is the same, but replies are slower.
 
+### 6. Scheduled-task templates (optional)
+
+The `crons/` directory has two templates for Muse scheduled tasks. They are not bridge services: you create the scheduled task in Muse and paste the template in. See [`crons/README.md`](crons/README.md).
+
+- `feishu-approval-notifier.md`: every 10 minutes it checks for background approvals waiting for you, and sends a card to your direct chat when there is one. Approving or rejecting still happens in the Muse app. Each approval gets at most 2 reminders (the first one, and one more after 60 minutes).
+- `feishu-doctor-daily.md`: once a day it runs `python -m feishu_bridge.tools.doctor_daily`, which runs the read-only self-check and messages `FEISHU_DM_CHAT_ID` only when something is FAIL. With no FAIL it stays silent.
+
 ## Internals
 
 ### Architecture
@@ -212,9 +223,10 @@ A running gateway process does not mean the long connection is still up. So besi
 
 - **Heartbeat**: the gateway writes the connection state to `wss_status.json`, including whether it is online, the time of the last heartbeat and last received event, and the result of the last backfill. While online, the heartbeat is refreshed every 30 seconds.
 - **Watchdog**: each round it checks the unit files, service state, and the queue API's `/health`, then looks at the heartbeat. If the heartbeat has not updated for 180 seconds, or the file does not exist, it treats this as an outage and restarts the gateway.
-- **Outage records**: the watchdog uses hook state to record the start time and cause of each outage. After recovery, if the outage lasted more than 60 seconds, it wakes a worker once to tell you in Feishu how long it was down and whether messages were backfilled. Outages under 60 seconds do not disturb you. If it cannot be fixed, it wakes the agent at most once every 10 minutes, sends no notice while repairing, and sends a single notice after recovery.
+- **Outage records**: the watchdog uses hook state to record the start time and cause of each outage. After recovery it wakes a worker once to tell you only when the outage affected your messages: messages were backfilled, some could not be recovered, a chat's backfill failed or did not finish, the backfill result is unknown, or the outage lasted over 24 hours (the length of the backfill window). If the backfill was clean and found nothing, or the outage was under 60 seconds, it recovers silently. The notice leads with what happened to your messages and puts the duration second; if another notice went out within the last hour, it says the service broke again. For each group that had messages recovered or lost, one short notice is also sent into that group. If it cannot be fixed, it wakes the agent at most once every 10 minutes, sends no notice while repairing, and sends a single notice after recovery.
+- **Backlog check**: if messages have waited in `new` or `send_failed` for over 10 minutes and have not been woken in the last 10 minutes, the watchdog wakes a worker to process them, at most once every 10 minutes. It is a safety net for when the new-message hook has stopped.
 - **Only the latest notice stays**: the recovery notice is sent by `send_outage_notice.py`. It sends the new notice first and recalls the previous one only after the new one is sent. The previous message_id is stored in `last_outage_notice.json` (runtime state, listed in `.gitignore`). Recalls that fail stay in a pending list and are retried on the next run. So even with several outages a day, only the latest notice stays in Feishu; in the worst case the old and new notices briefly coexist. Feishu can only recall messages sent within 24 hours, so older notices stay and are no longer retried.
-- **Machine replaced**: while the machine is being replaced, the watchdog is also down, so it never sees the outage. When it comes back, it notices the unit files are missing, reinstalls them and starts the services, then estimates the outage length from the last heartbeat in the heartbeat file. If it is over 60 seconds, a recovery notice is still sent, with the cause recorded as `vm-replaced`.
+- **Machine replaced**: while the machine is being replaced, the watchdog is also down, so it never sees the outage. When it comes back, it notices the unit files are missing, reinstalls them and starts the services, then estimates the outage length from the last heartbeat in the heartbeat file. If it is over 60 seconds, the same rule applies: a recovery notice is sent only when the backfill shows your messages were affected, with the cause recorded as `vm-replaced`.
 - **Startup backfill**: every time the gateway starts, it fetches the last 24 hours of messages over the HTTP API and queues the ones missed during the outage. It de-duplicates by `message_id`, and skips a message if the queue has the same text within 24 hours, so you do not get a second answer after resending. For direct chat you must set `FEISHU_DM_CHAT_ID` first; in groups, only messages that @mention the bot are backfilled. At most the latest 5 messages per chat are backfilled, and earlier ones are not recovered.
 
 Two limits apply: messages older than 24 hours, and anything beyond 5 messages per chat, are not recovered and must be resent. The watchdog runs on the same machine as the gateway, so if the machine itself goes down or is replaced, the watchdog stops too, and recovery waits until the machine is back; the outage length can only be estimated from the last heartbeat.
@@ -222,9 +234,12 @@ Two limits apply: messages older than 24 hours, and anything beyond 5 messages p
 ### Queue reliability
 
 - **Claiming**: before replying, a worker calls `POST /queue/<id>/claim`, which marks the message `processing`. Claiming the same message twice returns 409, so two workers never reply to the same message. If there is no reply within 5 minutes of claiming, the hook puts it back to `new`.
+- **Parallel work in one chat**: messages from the same chat can be claimed by different workers at the same time, so one long task does not block the chat. The cost is that replies are not guaranteed to arrive in message order.
 - **Send before marking done**: `POST /queue/<id>/reply` sends the reply to Feishu first and marks the message `done` only after everything is sent. If sending fails, the message is marked `send_failed`, the reason goes into the `send_error` column, and 502 is returned. The hook wakes `send_failed` messages again so the worker can retry.
 - **Resume partial sends**: a long reply is sent in chunks, and the number of chunks already sent is stored in `sent_chunks`. A retry continues from the chunks not yet sent instead of starting over.
-- **Stuck notice**: if the same message is woken 3 times in a row and still not handled, the hook payload carries `stuck: true`. The worker should skip it, handle the later messages, and then tell the user why it was stuck.
+- **Stuck notice**: if the same message is woken 3 times in a row and still not handled, the hook payload carries `stuck: true`, and the bridge sends you one "processing is stuck" notice itself (once per message). The worker should skip it, handle the later messages, and then work on it, or explain why it cannot.
+- **Progress notices**: for a long task, the worker calls `fast_path progress <row_id> "<text>"` to send a short status message. It limits itself to one message per 5 minutes and 6 per message, and it does not claim the row.
+- **Failure notice**: `queue_api` retries a failed send automatically, with growing delays. When the retries are used up (8 attempts, 1 hour since the first failure, or an error that retrying cannot fix, such as a missing permission), the bridge sends one notice into the chat with the start of the reply and asks you to resend. It is sent once per message (`failure_notified`).
 - **Input validation**: a `reply_text` that is not a string, is empty, or is over 20000 characters, or an `id` that is not purely numeric, returns 400.
 - **Forward de-duplication**: the same forward pushed again within 10 minutes is skipped. Records are stored in the `forwarded_flushed` table and survive a gateway restart.
 - **Concurrent writes**: `messages.db` uses WAL mode with a 10-second busy_timeout, and enqueueing retries 3 times on a lock conflict. WAL adds two files, `messages.db-wal` and `messages.db-shm` (both in `.gitignore`). To back up, run `PRAGMA wal_checkpoint(TRUNCATE)` first, or copy both files too.
@@ -263,9 +278,11 @@ All Python modules are in the `feishu_bridge/` package and run as `python -m fei
 | `tools/wiki.py` / `tools/drive.py` / `tools/bitable.py` | Wiki, Drive, Bitable |
 | `tools/group_assistant.py` | Group assistant: data fetching and local compression for @mention task creation and group minutes |
 | `tools/intent_classifier.py` | Tags each message with an intent (logging only; does not change routing) |
-| `tools/fast_path.py` | Fast path: fixed commands such as the weather are answered directly by a script without waking Muse; it also runs card confirmation actions |
+| `tools/fast_path.py` | Fast path: fixed commands such as the weather, `/stop`, and `/new` are handled directly by a script without waking Muse; it also runs card confirmation actions and sends the progress and stuck notices |
+| `tools/doctor_daily.py` | Runs the self-check once and messages `FEISHU_DM_CHAT_ID` only when there is a FAIL; meant for a daily scheduled task |
 | `tools/get_weather.py` / `tools/get_market.py` | Weather and market data scripts used by the bot menu |
 | `hooks/` | The two hook scripts and the worker prompts |
+| `crons/` | Templates for Muse scheduled tasks: the background approval reminder and the daily self-check |
 | `systemd/` | systemd service templates and the install script |
 | `MENU.md` | How the bot menu maps to preset texts |
 | `research/feishu-muse-skill-draft.md` | A draft operations manual for the worker, covering script usage and Feishu API pitfalls |
@@ -309,7 +326,7 @@ Most likely `QUEUE_API_KEY` in `.env` is empty. An API without a secret is the s
 
 ### A reply shows as failed to send (the API returned 502)
 
-Feishu did not accept the message, and it was marked `send_failed`, with the reason in the `send_error` column of `messages.db`. The hook wakes the worker again to retry, and chunks already sent are not resent. If it still fails after several retries, check the reason first; the usual causes are missing permissions or the bot not being in the group.
+Feishu did not accept the message, and it was marked `send_failed`, with the reason in the `send_error` column of `messages.db`. The hook wakes the worker again to retry, and chunks already sent are not resent. If it still fails after several retries, check the reason first; the usual causes are missing permissions or the bot not being in the group. After the automatic retries are used up, the bridge also sends one failure notice into the chat.
 
 ### `messages.db-wal` and `messages.db-shm` appeared after an upgrade
 
