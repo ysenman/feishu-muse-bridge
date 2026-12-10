@@ -11,6 +11,8 @@ logs/
 wss_status.json
 wss_status.json.tmp
 last_outage_notice.json
+last_stale_wake
+approval_notices.json
 
 # 外发文件的暂存目录
 outgoing/

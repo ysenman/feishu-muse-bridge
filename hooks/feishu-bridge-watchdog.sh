@@ -229,6 +229,37 @@ read_backfill() {
   fi
 }
 
+# 恢复通知按“用户影响”触发，不按“断线时长”触发。
+# 回补结果为空（null，无法确认）时按有影响处理，宁可多通知一次，
+# 不可把一次可能丢消息的断线静默掉。旧格式（无 chats/total_enqueued，
+# 只有顶层 found/enqueued）同样适用。
+# 需要通知：total_enqueued>0，或任一会话 skipped_overflow>0，
+# 或任一会话 error 非空，或 truncated=true，或 discovery_error 非空。
+# 不需要通知：回补扫描完成、found/enqueued/overflow 均为 0 且无错误。
+backfill_needs_notify() {
+  local bf="${1:-null}"
+  if [[ -z "$bf" || "$bf" == "null" ]]; then
+    return 0
+  fi
+  local total overflow truncated has_error discovery_error has_chat_truncated
+  total=$(printf '%s' "$bf" | jq -r '(.total_enqueued // .enqueued // 0)' 2>/dev/null || echo 0)
+  overflow=$(printf '%s' "$bf" | jq -r '((.chats // [] | map(.skipped_overflow // 0) | add // 0) + (.skipped_overflow // 0))' 2>/dev/null || echo 0)
+  truncated=$(printf '%s' "$bf" | jq -r '(.truncated // false)' 2>/dev/null || echo false)
+  has_error=$(printf '%s' "$bf" | jq -r 'if ((.chats // []) | map(select(.error != null)) | length) > 0 then "1" else "0" end' 2>/dev/null || echo 0)
+  discovery_error=$(printf '%s' "$bf" | jq -r '(.discovery_error // null)' 2>/dev/null || echo null)
+  # 注意：顶层 truncated 只在会话循环本身超时才置位，某会话内部扫到一半
+  # 超时只置该会话的 chats[].truncated，不会冒泡到顶层，这里要一起查。
+  has_chat_truncated=$(printf '%s' "$bf" | jq -r 'if ((.chats // []) | map(select(.truncated == true)) | length) > 0 then "1" else "0" end' 2>/dev/null || echo 0)
+  case "$total" in ''|*[!0-9-]*) total=0 ;; esac
+  case "$overflow" in ''|*[!0-9-]*) overflow=0 ;; esac
+  if [[ "$total" -gt 0 || "$overflow" -gt 0 || "$truncated" == "true" \
+        || "$has_chat_truncated" == "1" || "$has_error" == "1" \
+        || "$discovery_error" != "null" ]]; then
+    return 0
+  fi
+  return 1
+}
+
 if [[ -n "$FAILED" ]]; then
   # 从 FAILED 里取失败原因：每段 "svc:reason" 取第一个冒号后的 reason，
   # 第一段的 reason 即本次断线的首次失败原因。
@@ -301,12 +332,20 @@ if [[ "$OUTAGE_SINCE" != "0" && "$DEFERRED_WSS_CHECK" != "1" ]]; then
   # 不能算恢复，交给下文的 deferred 分支处理。）
   DOWNTIME=$((NOW - OUTAGE_SINCE))
   if [[ "$DOWNTIME" -gt 60 && "$NOTIFIED" == "false" ]]; then
-    # 断线超过 60 秒且期间没通知过：wake 一次告知恢复情况，再清除 episode。
-    # 注意：先清 state 再 wake（wake 会直接 exit，后面的清 state 跑不到）。
+    # 断线超过 60 秒且期间没通知过，但只有回补显示有用户影响
+    # （找回了消息 / 有溢出 / 回补出错或未扫完 / 回补结果未知）才 wake
+    # 发恢复通知；回补干净且无消息时静默恢复，不打扰用户。
+    # 注意：先清 state 再 wake/silent（两者都会直接 exit，后面的清 state 跑不到）。
     BACKFILL_JSON=$(read_backfill)
     clear_episode "$LAST"
-    wake "feishu bridge recovered" "$(jq -cn --argjson downtime "$DOWNTIME" --arg cause "$EP_CAUSE" --argjson backfill "$BACKFILL_JSON" \
-      '{recovered: true, downtime_seconds: $downtime, cause: $cause, backfill: $backfill}')"
+    # 断线超过 24 小时：回补窗口本身只有 24 小时，窗口外的消息根本没被
+    # 扫描，回补再干净也不能证明没丢消息，一律按有影响处理。
+    if [[ "$DOWNTIME" -gt 86400 ]] || backfill_needs_notify "$BACKFILL_JSON"; then
+      wake "feishu bridge recovered" "$(jq -cn --argjson downtime "$DOWNTIME" --arg cause "$EP_CAUSE" --argjson backfill "$BACKFILL_JSON" \
+        '{recovered: true, downtime_seconds: $downtime, cause: $cause, backfill: $backfill}')"
+    fi
+    silent "feishu bridge recovered (no user impact)" "$(jq -cn --argjson downtime "$DOWNTIME" --arg cause "$EP_CAUSE" --argjson backfill "$BACKFILL_JSON" \
+      '{recovered: true, downtime_seconds: $downtime, cause: $cause, backfill: $backfill, user_impact: false}')"
   fi
   # downtime <= 60，或断线期间已通知过：静默恢复，不打扰用户。
   clear_episode "$LAST"
@@ -338,7 +377,8 @@ fi
 
 # 虚拟机被替换、但本轮检查已全部通过（网关已重连）：断线发生在看门狗
 # 停跑期间，没有任何 FAILED 轮询打开过 episode，上面恢复分支跑不到。
-# 用重启前的心跳估计断线时长，超过 60 秒就补发一次恢复通知（附回补结果）；
+# 用重启前的心跳估计断线时长，超过 60 秒且回补显示有用户影响才补发
+# 一次恢复通知（附回补结果）；回补干净无消息时静默。
 # 不超过 60 秒，或估计不出来（心跳与文件时间都拿不到），则静默，不编数字。
 if [[ "$UNIT_REINSTALLED" == "1" && "$OUTAGE_SINCE" == "0" ]]; then
   EST_START=$(estimate_disconnect_epoch)
@@ -347,9 +387,86 @@ if [[ "$UNIT_REINSTALLED" == "1" && "$OUTAGE_SINCE" == "0" ]]; then
     if [[ "$DOWNTIME" -gt 60 ]]; then
       BACKFILL_JSON=$(read_backfill)
       clear_episode "$LAST"
-      wake "feishu bridge recovered" "$(jq -cn --argjson downtime "$DOWNTIME" --arg cause "vm-replaced" --argjson backfill "$BACKFILL_JSON" \
-        '{recovered: true, downtime_seconds: $downtime, cause: $cause, backfill: $backfill}')"
+      if [[ "$DOWNTIME" -gt 86400 ]] || backfill_needs_notify "$BACKFILL_JSON"; then
+        wake "feishu bridge recovered" "$(jq -cn --argjson downtime "$DOWNTIME" --arg cause "vm-replaced" --argjson backfill "$BACKFILL_JSON" \
+          '{recovered: true, downtime_seconds: $downtime, cause: $cause, backfill: $backfill}')"
+      fi
+      silent "feishu bridge recovered (no user impact)" "$(jq -cn --argjson downtime "$DOWNTIME" --arg cause "vm-replaced" --argjson backfill "$BACKFILL_JSON" \
+        '{recovered: true, downtime_seconds: $downtime, cause: $cause, backfill: $backfill, user_impact: false}')"
     fi
+  fi
+fi
+
+# 积压检查——服务都健康，但队列里有超过 10 分钟
+# 没人动过的行（new/send_failed）。doctor.py 的 queue:stale-new
+# 只报 FAIL、不处理，这里直接唤醒 worker 去处理，等于把这项检查
+# 从“每天人工看”搬进 30 秒轮询。
+# 只挑上次唤醒也在 10 分钟前的行：hook 正常工作时它每轮都会唤醒，
+# 看门狗不重复插手；hook 停了、last_wake_at 不动时才由这里兜底。
+# 节流：每 10 分钟最多唤醒一次（$BRIDGE/last_stale_wake 文件记时间），
+# 否则 hook 一直停着、每 30 秒唤醒一次会刷屏。
+stale_rows_json() {
+  if [[ ! -f "$BRIDGE/messages.db" ]]; then
+    echo "[]"
+    return
+  fi
+  python3 - "$BRIDGE/messages.db" 2>/dev/null <<'PYEOF' || echo "[]"
+import json, sqlite3, sys, time
+from datetime import datetime, timezone
+db = sys.argv[1]
+now = int(time.time())
+out = []
+try:
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+    try:
+        rows = conn.execute(
+            "SELECT id, message_id, status, created_at, last_wake_at "
+            "FROM messages WHERE status IN ('new', 'send_failed') "
+            "ORDER BY id ASC LIMIT 50"
+        ).fetchall()
+    finally:
+        conn.close()
+except sqlite3.Error:
+    print("[]")
+    raise SystemExit
+for rid, mid, status, created_at, last_wake in rows:
+    if isinstance(created_at, int):
+        created = created_at
+    elif isinstance(created_at, str):
+        try:
+            created = int(datetime.strptime(
+                created_at, "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=timezone.utc).timestamp())
+        except ValueError:
+            continue
+    else:
+        continue
+    age = now - created
+    if age <= 600:
+        continue
+    last_wake = last_wake or 0
+    if last_wake and now - last_wake < 600:
+        continue
+    out.append({"id": rid, "message_id": mid, "status": status,
+                "age_secs": age})
+    if len(out) >= 5:
+        break
+print(json.dumps(out))
+PYEOF
+}
+
+STALE_JSON=$(stale_rows_json)
+STALE_COUNT=$(printf '%s' "$STALE_JSON" | jq 'length' 2>/dev/null || echo 0)
+case "$STALE_COUNT" in ''|*[!0-9]*) STALE_COUNT=0 ;; esac
+if [[ "$STALE_COUNT" -gt 0 ]]; then
+  LAST_STALE_WAKE=0
+  if [[ -f "$BRIDGE/last_stale_wake" ]]; then
+    LAST_STALE_WAKE=$(cat "$BRIDGE/last_stale_wake" 2>/dev/null || echo 0)
+  fi
+  case "$LAST_STALE_WAKE" in ''|*[!0-9]*) LAST_STALE_WAKE=0 ;; esac
+  if [[ $((NOW - LAST_STALE_WAKE)) -ge 600 ]]; then
+    printf '%s' "$NOW" > "$BRIDGE/last_stale_wake" || true
+    wake "feishu bridge stale queue" "$(jq -cn --argjson rows "$STALE_JSON" '{stale_queue: true, rows: $rows}')"
   fi
 fi
 

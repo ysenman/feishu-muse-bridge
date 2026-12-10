@@ -117,6 +117,9 @@ def ensure_columns(conn):
             # 次数（last_wake_at / wake_attempts），与 gateway.init_db 同款。
             ("last_wake_at", "ALTER TABLE messages ADD COLUMN last_wake_at INTEGER DEFAULT 0"),
             ("wake_attempts", "ALTER TABLE messages ADD COLUMN wake_attempts INTEGER DEFAULT 0"),
+            # 重试耗尽失败告知已发送标记，与
+            # gateway.init_db 同款。
+            ("failure_notified", "ALTER TABLE messages ADD COLUMN failure_notified INTEGER DEFAULT 0"),
         ):
             if col not in cols:
                 try:
@@ -311,6 +314,48 @@ def _mark_needs_agent(row_id: int) -> None:
         conn.close()
 
 
+def _notify_send_failure(row_id: int, chat_id: str, reply_text: str) -> None:
+    """重试耗尽后确定性地发一条失败告知（每行只发一次）。
+
+    发给原消息所在的会话，带回复正文前 40 字，方便用户认出是哪条。
+    发送失败不抛错（只记日志），标记不写——hook 会唤醒 worker，
+    worker 按提示词向用户说明发送失败。成功才写 failure_notified=1。
+    """
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT failure_notified FROM messages WHERE id=?", (row_id,)
+        ).fetchone()
+        if not row or row[0]:
+            return
+    finally:
+        conn.close()
+    excerpt = (reply_text or "").strip().replace("\n", " ")[:40]
+    text = "这条回复发送失败，已重试多次仍未成功，请检查后重发一次。"
+    if excerpt:
+        text = (f"这条回复发送失败，已重试多次仍未成功：{excerpt}……"
+                "请检查后重发一次。")
+    try:
+        from feishu_bridge.core.gateway import send_text
+        send_text(chat_id, text)
+    except Exception as exc:  # noqa: BLE001（发送失败留给 worker 汇报）
+        print(f"[retry] failure notice send failed id={row_id}: {exc}")
+        return
+    conn = _connect()
+    try:
+        conn.execute(
+            "UPDATE messages SET failure_notified=1 WHERE id=?", (row_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _give_up(row_id: int, chat_id: str, reply_text: str) -> None:
+    """重试耗尽：交 agent + 发失败告知（每行只发一次）。"""
+    _mark_needs_agent(row_id)
+    _notify_send_failure(row_id, chat_id, reply_text)
+
+
 def _retry_one(row_id: int, send_fn, now: int):
     """重试一行 send_failed。返回 (attempted, done, gave_up)。"""
     conn = _connect()
@@ -339,12 +384,12 @@ def _retry_one(row_id: int, send_fn, now: int):
         return False, False, False
     (_status, chat_id, reply_text, sent_chunks, attempts,
      first_attempt_at, message_id, ack_reaction_id) = row
-    # 超过 1 小时：不再重试，交 agent（hook 下轮唤醒）。
+    # 超过 1 小时：不再重试，交 agent（hook 下轮唤醒）+ 发失败告知。
     if first_attempt_at and now - first_attempt_at > RETRY_WINDOW_SECS:
-        _mark_needs_agent(row_id)
+        _give_up(row_id, chat_id, reply_text)
         return True, False, True
     if (attempts or 0) >= RETRY_MAX_ATTEMPTS:
-        _mark_needs_agent(row_id)
+        _give_up(row_id, chat_id, reply_text)
         return True, False, True
     chunks = build_reply_chunks(reply_text, [])
     sent, sent_count, error = send_fn(
@@ -383,6 +428,9 @@ def _retry_one(row_id: int, send_fn, now: int):
              needs_agent, row_id),
         )
         conn.commit()
+        if needs_agent:
+            # 重试耗尽（不可重试错误或第 8 次失败）：发失败告知。
+            _notify_send_failure(row_id, chat_id, reply_text)
         return True, False, bool(needs_agent)
     finally:
         conn.close()
@@ -496,19 +544,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"error": "unauthorized"})
         parts = urlparse(self.path).path.strip("/").split("/")
         # POST /queue/<id>/claim（#3）：原子认领，防两个 worker 重复回复。
+        # 不做同会话串行：长任务会堵住整个会话。同一会话的多条消息
+        # 可以同时被不同 worker 认领、并行处理，回复顺序不保证与消息
+        # 顺序一致；各行靠 claim 租约（300 秒 + renew）防重复。
         if len(parts) == 3 and parts[0] == "queue" and parts[2] == "claim":
             if not parts[1].isdigit():
                 return self._json(400, {"error": "invalid id"})
             conn = _connect()
             try:
                 row = conn.execute(
-                    "SELECT id FROM messages WHERE id=?", (parts[1],)
+                    "SELECT id FROM messages WHERE id=?",
+                    (parts[1],)
                 ).fetchone()
                 if not row:
                     return self._json(404, {"error": "message not found"})
                 cur = conn.execute(
-                    "UPDATE messages SET status='processing', claimed_at=? "
-                    "WHERE id=? AND status IN ('new', 'send_failed')",
+                    "UPDATE messages SET status='processing', "
+                    "claimed_at=? WHERE id=? "
+                    "AND status IN ('new', 'send_failed')",
                     (int(time.time()), parts[1]),
                 )
                 conn.commit()
