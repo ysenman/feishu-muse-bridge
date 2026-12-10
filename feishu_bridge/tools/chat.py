@@ -18,7 +18,7 @@
     .venv/bin/python -m feishu_bridge.tools.chat members <chat_id>
     .venv/bin/python -m feishu_bridge.tools.chat session --name "群名" --user <open_id>
         [--greeting "问候语"] [--description "描述"]
-    .venv/bin/python -m feishu_bridge.tools.chat delete <chat_id> --confirm
+    .venv/bin/python -m feishu_bridge.tools.chat delete <chat_id> --confirm [--allow-unprotected]
 
 规则（已按 lark-oapi SDK 与 clawdbot-feishu 提取报告第 13 节核对）：
   - 公告分两种格式，先调 docx 接口取 announcement_type 再分流：
@@ -56,6 +56,8 @@
   - 删群：DELETE /im/v1/chats/:chat_id，要求机器人是群主，删群不可逆；
     必须带 --confirm；且拒绝删除用户的私聊 chat_id
     （FEISHU_DM_CHAT_ID 对应的私聊），只删本次新建的测试群。
+    没设置 FEISHU_DM_CHAT_ID 时无法判断哪个是私聊，默认拒绝删群；
+    确认要删的不是私聊时，再加 --allow-unprotected 放行。
 
 接口路径与字段已按 .venv 里 lark-oapi SDK 核对：
     im/v1:   chats（create/get/delete）、chats/:id/members（create/list）、
@@ -99,7 +101,7 @@ load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path
 
 DEFAULT_USER = os.environ.get("FEISHU_OWNER_OPEN_ID", "").strip()
 # 用户与机器人的私聊会话：删群时硬拒绝，绝不允许误删。
-PROTECTED_CHAT_ID = os.environ.get("FEISHU_DM_CHAT_ID", "").strip()  # 未设置时删群保护不生效
+PROTECTED_CHAT_ID = os.environ.get("FEISHU_DM_CHAT_ID", "").strip()  # 未设置时删群需 --allow-unprotected
 
 BLOCK_TYPE_NAMES = {
     1: "Page", 2: "Text", 3: "Heading1", 4: "Heading2", 5: "Heading3",
@@ -520,7 +522,13 @@ def cmd_delete(args, token: str) -> None:
               file=sys.stderr)
         sys.exit(1)
     if not PROTECTED_CHAT_ID:
-        print("警告：未设置 FEISHU_DM_CHAT_ID，删群保护未生效；"
+        if not args.allow_unprotected:
+            print("refusing to delete chat: FEISHU_DM_CHAT_ID is not set, so the "
+                  "user's DM chat cannot be told apart from a test group. "
+                  "Set FEISHU_DM_CHAT_ID, or add --allow-unprotected if you are "
+                  "sure this is not the DM chat.", file=sys.stderr)
+            sys.exit(1)
+        print("警告：未设置 FEISHU_DM_CHAT_ID，已按 --allow-unprotected 放行；"
               "请确认要删的是本次新建的测试群。", file=sys.stderr)
     api_request(
         "DELETE", f"/im/v1/chats/{args.chat_id}", token, "delete chat",
@@ -606,6 +614,8 @@ def main() -> None:
     p = sub.add_parser("delete", help="删群（需 --confirm，不可逆）")
     p.add_argument("chat_id")
     p.add_argument("--confirm", action="store_true")
+    p.add_argument("--allow-unprotected", action="store_true",
+                   help="未设置 FEISHU_DM_CHAT_ID 时仍然放行删群")
     p.set_defaults(func=lambda a, t: cmd_delete(a, t))
 
     args = parser.parse_args()
