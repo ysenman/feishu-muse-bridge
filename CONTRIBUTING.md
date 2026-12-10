@@ -23,5 +23,5 @@ PR 合并前需要满足：
 ## 注意事项
 
 - 不要提交 `.env`、`messages.db`、`downloads/`、日志，以及任何 App Secret、token、open_id、chat_id 等真实数据。示例里请用 `ou_xxx` 这类假值。
-- 改了配置项、脚本参数或部署步骤，请同步更新 README 和 `.env.example`。
+- 改了配置项、脚本参数或部署步骤，请同步更新三份 README（`README.md` 英文、`README.zh-CN.md` 中文、`README.ja.md` 日文）和 `.env.example`。只会一种语言时，先改自己会的那份，并在 PR 里说明，其他语言由维护者补。
 - 安全问题请不要公开发 issue，按 [SECURITY.md](SECURITY.md) 私下报告。
