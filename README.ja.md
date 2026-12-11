@@ -11,7 +11,7 @@ Feishu(飛書)のボットを Muse につなぎます。Feishu でボットに�
 [![ライセンス](https://img.shields.io/badge/%E3%83%A9%E3%82%A4%E3%82%BB%E3%83%B3%E3%82%B9-MIT-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 
-[機能](#機能) · [MuseとFeishuの連携](#museとfeishuの連携) · [動作方式と制限](#動作方式と制限) · [デプロイ](#デプロイ) · [内部構造](#内部構造) · [よくある質問](#よくある質問) · [コントリビュート](#コントリビュート) · [Issue を報告する](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
+[スクリーンショット](#スクリーンショット) · [機能](#機能) · [MuseとFeishuの連携](#museとfeishuの連携) · [動作方式と制限](#動作方式と制限) · [デプロイ](#デプロイ) · [内部構造](#内部構造) · [よくある質問](#よくある質問) · [コントリビュート](#コントリビュート) · [Issue を報告する](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
 
 </div>
 
@@ -20,6 +20,32 @@ Feishu(飛書)のボットを Muse につなぎます。Feishu でボットに�
 チャットのほかに、ファイルの送受信、PDF の内容の読み取り、音声メッセージの送信、クラウドドキュメントと Bitable(多次元テーブル)の読み書き、タスクとリマインダーの作成、グループ告知の管理、メッセージの転送もできます。
 
 > Feishu は Lark の中国版です。このプロジェクトは現在、Feishu 中国版のみに対応しています。
+
+## スクリーンショット
+
+Feishu での実際の利用画面です。
+
+<table>
+  <tr>
+    <td align="center" valign="top"><img src="image/0769c84491d7c42eca50c49aede615da7a2a0808_2_545x500.jpg" alt="画像生成" width="360"><br>画像生成：Muse が画像を作り、Feishu に直接送ります</td>
+    <td align="center" valign="top"><img src="image/902a585ff6fa8fa44612fed0c85fb956c215a8e5_2_545x500.png" alt="動画生成" width="360"><br>動画生成：10 秒の動画を Feishu に送ります。元ファイルは zip にまとめて送ることもできます</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="image/d8b040b23dac7e8827fe557ab44f129908ea40ab_2_552x500.jpg" alt="画像の読み取り" width="360"><br>画像の読み取り：画像を送ると Muse が内容を説明します</td>
+    <td align="center" valign="top"><img src="image/image1.png" alt="PDF の読み取り" width="360"><br>PDF の読み取り：約 9MB の PDF を送ると Muse が要約します</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="image/image.png" alt="音声メッセージ" width="360"><br>音声メッセージ：Muse が送った音声を Feishu でそのまま再生できます</td>
+    <td align="center" valign="top"><img src="image/fe6a2e071eb257ef8e50b970a456e4f310fd674f_2_545x500.png" alt="クラウドドキュメント" width="360"><br>クラウドドキュメント：Muse がレポートを Feishu のドキュメントにまとめ、リンクを送ります</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="image/cb73ce9612cc2a60da5f0c1b99ef92f9c7945684_2_545x500.png" alt="カードと取り消し" width="360"><br>カードと取り消し：<code>send_card.py</code> でカードを送り、短い文は通常のメッセージで送ります。ボットは自分のメッセージを取り消せます</td>
+    <td align="center" valign="top"><img src="image/68f60839d621e99069be3345c37d7868d1b7fc2d_2_545x500.jpg" alt="切断からの復旧" width="360"><br>切断からの復旧：約 59 分の切断から自動で復旧し、その間に送られた /stop と /new を順に処理しました。入力欄の上はクイックコマンドのメニューです</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" colspan="2"><img src="image/ab00764b8d87a927ef46d937533f999d73275b27_2_690x410.jpg" alt="バックグラウンド承認" width="560"><br>バックグラウンド承認：Muse があなたの承認を必要とするとき(ここでは公開リンクの作成)、Feishu に通知が届き、Muse アプリで承認または拒否します</td>
+  </tr>
+</table>
 
 ## 機能
 
