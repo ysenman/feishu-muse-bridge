@@ -11,7 +11,7 @@ Connect a Feishu bot to Muse: chat with the bot or @mention it in Feishu, and Mu
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 
-[Features](#features) · [How Muse and Feishu work together](#how-muse-and-feishu-work-together) · [How it works and limitations](#how-it-works-and-limitations) · [Deployment](#deployment) · [Internals](#internals) · [FAQ](#faq) · [Contributing](#contributing) · [Report an issue](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
+[Screenshots](#screenshots) · [Features](#features) · [How Muse and Feishu work together](#how-muse-and-feishu-work-together) · [How it works and limitations](#how-it-works-and-limitations) · [Deployment](#deployment) · [Internals](#internals) · [FAQ](#faq) · [Contributing](#contributing) · [Report an issue](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
 
 </div>
 
@@ -20,6 +20,32 @@ Connect a Feishu bot to Muse: chat with the bot or @mention it in Feishu, and Mu
 Besides chatting, it can send and receive files, read PDFs, send voice messages, read and write cloud docs and Bitable tables, create tasks and reminders, manage group announcements, and forward messages.
 
 > Feishu is the China edition of Lark. This project currently supports the Feishu China edition only.
+
+## Screenshots
+
+Real conversations with the bot in Feishu:
+
+<table>
+  <tr>
+    <td align="center" valign="top"><img src="image/0769c84491d7c42eca50c49aede615da7a2a0808_2_545x500.jpg" alt="Image generation" width="360"><br>Image generation: Muse creates an image and sends it to Feishu</td>
+    <td align="center" valign="top"><img src="image/902a585ff6fa8fa44612fed0c85fb956c215a8e5_2_545x500.png" alt="Video generation" width="360"><br>Video generation: a 10-second video sent to Feishu; the original file can also be sent as a zip</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="image/d8b040b23dac7e8827fe557ab44f129908ea40ab_2_552x500.jpg" alt="Image understanding" width="360"><br>Image understanding: send an image and Muse explains what it shows</td>
+    <td align="center" valign="top"><img src="image/image1.png" alt="PDF reading" width="360"><br>PDF reading: send a PDF of about 9 MB and Muse summarizes it</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="image/image.png" alt="Voice message" width="360"><br>Voice message: Muse sends a voice message that plays in Feishu</td>
+    <td align="center" valign="top"><img src="image/fe6a2e071eb257ef8e50b970a456e4f310fd674f_2_545x500.png" alt="Cloud doc" width="360"><br>Cloud doc: Muse writes a report as a Feishu doc and sends the link</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="image/cb73ce9612cc2a60da5f0c1b99ef92f9c7945684_2_545x500.png" alt="Cards and recall" width="360"><br>Cards and recall: <code>send_card.py</code> sends a card, short text goes out as a plain message, and the bot can recall its own messages</td>
+    <td align="center" valign="top"><img src="image/68f60839d621e99069be3345c37d7868d1b7fc2d_2_545x500.jpg" alt="Outage recovery" width="360"><br>Outage recovery: after a 59-minute outage the bridge recovered on its own and handled the /stop and /new sent in the meantime; the quick-command menu sits above the input box</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" colspan="2"><img src="image/ab00764b8d87a927ef46d937533f999d73275b27_2_690x410.jpg" alt="Background approval" width="560"><br>Background approval: when Muse needs your approval (here, creating a public link), Feishu shows a reminder and you approve or deny in the Muse app</td>
+  </tr>
+</table>
 
 ## Features
 

@@ -11,13 +11,39 @@
 [![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 
-[功能](#功能) · [Muse 能力与飞书功能的结合](#muse-能力与飞书功能的结合) · [工作方式和限制](#工作方式和限制) · [部署](#部署) · [工作原理](#工作原理) · [常见问题](#常见问题) · [参与贡献](#参与贡献) · [反馈问题](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
+[截图](#截图) · [功能](#功能) · [Muse 能力与飞书功能的结合](#muse-能力与飞书功能的结合) · [工作方式和限制](#工作方式和限制) · [部署](#部署) · [工作原理](#工作原理) · [常见问题](#常见问题) · [参与贡献](#参与贡献) · [反馈问题](https://github.com/ysenman/feishu-muse-bridge/issues/new/choose)
 
 </div>
 
 ---
 
 除了聊天，它还能收发文件、识别 PDF 内容、发送语音消息、读写云文档和多维表格、建任务和提醒、管理群公告、转发消息。
+
+## 截图
+
+下面是在飞书里实际使用的截图：
+
+<table>
+  <tr>
+    <td align="center" valign="top"><img src="image/0769c84491d7c42eca50c49aede615da7a2a0808_2_545x500.jpg" alt="生图" width="360"><br>生图：Muse 生成图片后直接发到飞书</td>
+    <td align="center" valign="top"><img src="image/902a585ff6fa8fa44612fed0c85fb956c215a8e5_2_545x500.png" alt="生成视频" width="360"><br>生成视频：10 秒视频直接发到飞书，原文件也能打包成 zip 发送</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="image/d8b040b23dac7e8827fe557ab44f129908ea40ab_2_552x500.jpg" alt="图片理解" width="360"><br>图片理解：发一张图，Muse 读懂并讲解内容</td>
+    <td align="center" valign="top"><img src="image/image1.png" alt="PDF 识别" width="360"><br>PDF 识别：发一份约 9MB 的 PDF，Muse 总结内容</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="image/image.png" alt="语音消息" width="360"><br>语音消息：Muse 发出语音，飞书里能直接播放</td>
+    <td align="center" valign="top"><img src="image/fe6a2e071eb257ef8e50b970a456e4f310fd674f_2_545x500.png" alt="云文档" width="360"><br>云文档：Muse 写好报告，生成飞书在线文档并发出链接</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="image/cb73ce9612cc2a60da5f0c1b99ef92f9c7945684_2_545x500.png" alt="卡片和撤回" width="360"><br>卡片和撤回：<code>send_card.py</code> 发卡片，短文本自动改发普通消息；机器人也能撤回自己的消息</td>
+    <td align="center" valign="top"><img src="image/68f60839d621e99069be3345c37d7868d1b7fc2d_2_545x500.jpg" alt="断线恢复" width="360"><br>断线恢复：服务断线约 59 分钟后自动恢复，补回断线期间的 /stop、/new 并逐条处理；输入框上方是快捷指令菜单</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" colspan="2"><img src="image/ab00764b8d87a927ef46d937533f999d73275b27_2_690x410.jpg" alt="后台审批" width="560"><br>后台审批：Muse 需要你批准的操作（这里是创建公开链接），飞书里会收到提醒，到 Muse 应用里批准或拒绝</td>
+  </tr>
+</table>
 
 ## 功能
 
